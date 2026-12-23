@@ -1,0 +1,326 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+import preauth_fetch as pf
+
+V1_DIST = PROJECT_ROOT / "tests" / "fixtures" / "v1_dist"
+V2_DIST = PROJECT_ROOT / "tests" / "fixtures" / "v2_dist"
+
+
+class _MockSPAServer:
+    """Local ThreadingHTTPServer serving an in-memory route table and recording requests."""
+
+    def __init__(
+        self,
+        routes: dict[str, tuple[int, str, bytes] | tuple[int, str, bytes, dict[str, str]]],
+    ) -> None:
+        self.routes = routes
+        self.requests_seen: list[tuple[str, str]] = []  # (path, user_agent)
+
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                ua = self.headers.get("User-Agent", "")
+                outer.requests_seen.append((self.path, ua))
+                clean_path = self.path.split("?", 1)[0]
+                entry = outer.routes.get(clean_path)
+                if entry is None:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"Not Found")
+                    return
+
+                if len(entry) == 4:
+                    status, ctype, body, extra_headers = entry
+                else:
+                    status, ctype, body = entry
+                    extra_headers = {}
+
+                self.send_response(status)
+                if ctype:
+                    self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockSPAServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=3)
+
+
+def _routes_from_fixture(fixture_dir: Path, extra_html_snippet: str = "") -> dict[str, tuple[int, str, bytes]]:
+    index_html = (fixture_dir / "index.html").read_text(encoding="utf-8")
+    if extra_html_snippet:
+        index_html = index_html.replace("</head>", f"    {extra_html_snippet}\n  </head>")
+    routes: dict[str, tuple[int, str, bytes]] = {
+        "/": (200, "text/html; charset=utf-8", index_html.encode("utf-8")),
+        "/index.html": (200, "text/html; charset=utf-8", index_html.encode("utf-8")),
+    }
+    for fpath in sorted((fixture_dir / "assets").glob("*")):
+        ctype = (
+            "text/css; charset=utf-8"
+            if fpath.suffix == ".css"
+            else "application/javascript; charset=utf-8"
+        )
+        routes[f"/assets/{fpath.name}"] = (200, ctype, fpath.read_bytes())
+    return routes
+
+
+class TestSSRFProtection(unittest.TestCase):
+    def test_blocks_private_loopback_link_local_cgnat_and_bad_schemes(self) -> None:
+        blocked_urls = [
+            "http://127.0.0.1:8080/",
+            "http://10.0.0.15/",
+            "http://172.16.4.1/",
+            "http://192.168.1.50/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.10/",
+            "http://[::1]:8000/",
+            "http://[::ffff:127.0.0.1]/",
+            "file:///etc/passwd",
+            "ftp://example.com/bundle.js",
+        ]
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(pf.SSRFBlockedError):
+                    pf.validate_url_ssrf(url, allow_private=False)
+
+    def test_loopback_mock_server_blocked_by_default_zero_requests_sent(self) -> None:
+        routes = _routes_from_fixture(V1_DIST)
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(pf.SSRFBlockedError):
+                    pf.fetch_snapshot(
+                        f"{srv.base_url}/", Path(tmp) / "snap", allow_private=False
+                    )
+            # Server must not have been contacted at all
+            self.assertEqual(srv.requests_seen, [])
+
+
+class TestFetchLimitsAndSameOrigin(unittest.TestCase):
+    def test_same_origin_static_only_no_api_calls_and_custom_ua(self) -> None:
+        extra_tags = (
+            '<script src="https://cdn.external.example/tracker.js"></script>\n'
+            '    <script src="/api/v1/bootstrap"></script>\n'
+            '    <script src="/assets/cross-redir.js"></script>'
+        )
+        routes = _routes_from_fixture(V1_DIST, extra_html_snippet=extra_tags)
+        routes["/assets/cross-redir.js"] = (
+            302,
+            "text/plain",
+            b"",
+            {"Location": "https://evil.external.example/stolen.js"},
+        )
+        custom_ua = "CustomBlueTeamAudit/1.2"
+
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "snap_v1"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    user_agent=custom_ua,
+                )
+
+                # index.html + 3 v1_dist assets = 4 files
+                self.assertEqual(meta["total_files"], 4)
+                self.assertTrue((out_dir / "snapshot-meta.json").exists())
+                self.assertTrue((out_dir / "index.html").exists())
+                self.assertTrue((out_dir / "assets" / "index-A1B2C3D4.js").exists())
+                self.assertTrue((out_dir / "assets" / "api-client-11223344.js").exists())
+                self.assertTrue((out_dir / "assets" / "index-99887766.css").exists())
+
+                # Verify custom User-Agent on every request & ZERO /api/ requests sent
+                self.assertTrue(len(srv.requests_seen) >= 4)
+                for req_path, req_ua in srv.requests_seen:
+                    self.assertEqual(req_ua, custom_ua)
+                    self.assertFalse(
+                        req_path.startswith("/api"),
+                        f"Unexpected /api/ request made: {req_path}",
+                    )
+
+                # Verify skipped reasons for cross-origin, /api/, and cross-origin redirect
+                reasons = {item["url"]: item["reason"] for item in meta["skipped"]}
+                self.assertEqual(
+                    reasons["https://cdn.external.example/tracker.js"], "cross_origin"
+                )
+                self.assertEqual(
+                    reasons[f"{srv.base_url}/api/v1/bootstrap"], "api_path_blocked"
+                )
+                self.assertTrue(
+                    reasons[f"{srv.base_url}/assets/cross-redir.js"].startswith(
+                        "ssrf_blocked:"
+                    )
+                )
+
+    def test_max_files_limit_enforced(self) -> None:
+        routes = _routes_from_fixture(V1_DIST)
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "snap_limited"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    max_files=2,
+                )
+                self.assertEqual(meta["total_files"], 2)
+                skipped_reasons = [item["reason"] for item in meta["skipped"]]
+                self.assertEqual(skipped_reasons.count("max_files_reached"), 2)
+                self.assertTrue(any("--max-files" in w for w in meta["warnings"]))
+
+    def test_max_bytes_limit_enforced(self) -> None:
+        routes = _routes_from_fixture(V1_DIST)
+        # Add a 5 KB asset that should exceed our 2200-byte cumulative budget
+        routes["/assets/huge-12345678.js"] = (
+            200,
+            "application/javascript",
+            b"a" * 5000,
+        )
+        idx_text = routes["/"][2].decode("utf-8").replace(
+            "</head>",
+            '    <script src="/assets/huge-12345678.js"></script>\n  </head>',
+        )
+        routes["/"] = (200, "text/html; charset=utf-8", idx_text.encode("utf-8"))
+
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "snap_bytes"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    max_bytes=2200,
+                )
+                self.assertLessEqual(meta["total_bytes"], 2200)
+                self.assertFalse((out_dir / "assets" / "huge-12345678.js").exists())
+                self.assertTrue(
+                    any(item["reason"] == "max_bytes_exceeded" for item in meta["skipped"])
+                )
+
+
+class TestFetchCLIEndToEnd(unittest.TestCase):
+    def _run_fetch_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "preauth_fetch.py"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_cli_ssrf_block_returns_exit_1(self) -> None:
+        routes = _routes_from_fixture(V1_DIST)
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                proc = self._run_fetch_cli(
+                    f"{srv.base_url}/", "--out", str(Path(tmp) / "blocked")
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("SSRF protection blocked", proc.stderr)
+                self.assertEqual(srv.requests_seen, [])
+
+    def test_cli_fetch_scan_and_diff_e2e_with_html_json_and_fail_above(self) -> None:
+        routes_v1 = _routes_from_fixture(V1_DIST)
+        routes_v2 = _routes_from_fixture(V2_DIST)
+
+        with _MockSPAServer(routes_v1) as srv1, _MockSPAServer(routes_v2) as srv2:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                snap1 = tmp_dir / "snap_v1"
+                snap2 = tmp_dir / "snap_v2"
+                scan_json = tmp_dir / "scan.json"
+                scan_html = tmp_dir / "scan.html"
+                diff_json = tmp_dir / "diff.json"
+                diff_html = tmp_dir / "diff.html"
+
+                # 1. Fetch v1 + immediate --scan + --json + --html + --fail-above 60 -> exit 2
+                p1 = self._run_fetch_cli(
+                    f"{srv1.base_url}/",
+                    "--allow-private",
+                    "--out",
+                    str(snap1),
+                    "--scan",
+                    "--json",
+                    str(scan_json),
+                    "--html",
+                    str(scan_html),
+                    "--fail-above",
+                    "60",
+                )
+                self.assertEqual(p1.returncode, 2, msg=p1.stderr)
+                self.assertIn("OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]", p1.stdout)
+                self.assertTrue((snap1 / "snapshot-meta.json").exists())
+                self.assertTrue(scan_json.exists())
+                self.assertTrue(scan_html.exists())
+                scan_payload = json.loads(scan_json.read_text(encoding="utf-8"))
+                self.assertEqual(scan_payload["risk"]["score"], 91)
+                self.assertEqual(scan_payload["summary"]["files_scanned"], 4)
+                self.assertIn("OPSEC SCAN", scan_html.read_text(encoding="utf-8"))
+
+                # 2. Fetch v2 + immediate --diff <snap1> + --json + --html + --fail-above 95 -> exit 0
+                p2 = self._run_fetch_cli(
+                    f"{srv2.base_url}/",
+                    "--allow-private",
+                    "--out",
+                    str(snap2),
+                    "--diff",
+                    str(snap1),
+                    "--json",
+                    str(diff_json),
+                    "--html",
+                    str(diff_html),
+                    "--fail-above",
+                    "95",
+                )
+                self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+                self.assertIn(
+                    "Deploy Summary : CSS unchanged, JS-only update + 1 new chunk added",
+                    p2.stdout,
+                )
+                self.assertTrue((snap2 / "snapshot-meta.json").exists())
+                self.assertTrue(diff_json.exists())
+                self.assertTrue(diff_html.exists())
+                diff_payload = json.loads(diff_json.read_text(encoding="utf-8"))
+                self.assertEqual(diff_payload["summary"]["semantic_change_count"], 3)
+                self.assertEqual(
+                    set(diff_payload["diff"]["api_endpoints"]["added"].keys()),
+                    {"/api/v1/billing/invoices", "/api/admin/webhooks/{param}/test"},
+                )
+                self.assertEqual(
+                    set(diff_payload["diff"]["api_endpoints"]["removed"].keys()),
+                    {"/api/admin/system/backup"},
+                )
+                self.assertIn("SEMANTIC DIFF", diff_html.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

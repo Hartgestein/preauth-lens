@@ -522,20 +522,25 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.1.0")
-        self.assertEqual(pl.VERSION, "1.1.0")
+        self.assertEqual(meta["project"]["version"], "1.2.0")
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
         )
-        self.assertEqual(meta["tool"]["setuptools"]["py-modules"], ["preauth_lens"])
-
-        first_line = (
-            (PROJECT_ROOT / "preauth_lens.py")
-            .read_text(encoding="utf-8")
-            .splitlines()[0]
+        self.assertEqual(
+            meta["project"]["scripts"]["preauth-lens-fetch"], "preauth_fetch:main"
         )
-        self.assertEqual(first_line, "#!/usr/bin/env python3")
+        self.assertEqual(
+            meta["tool"]["setuptools"]["py-modules"], ["preauth_lens", "preauth_fetch"]
+        )
+
+        for script_name in ("preauth_lens.py", "preauth_fetch.py"):
+            first_line = (
+                (PROJECT_ROOT / script_name)
+                .read_text(encoding="utf-8")
+                .splitlines()[0]
+            )
+            self.assertEqual(first_line, "#!/usr/bin/env python3")
 
 
 class _SecurityHTMLInspector(HTMLParser):

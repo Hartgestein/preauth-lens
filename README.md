@@ -4,7 +4,9 @@
 
 Modern React/Vite Single Page Applications (SPAs) often ship the entire application bundle (`dist/`) to unauthenticated visitors before login. `preauth-lens` inspects local build artifacts to surface pre-auth OPSEC exposure—API endpoints, RBAC matrices, internal routes, feature flags, operational/CLI/SQL leaks, source maps, and high-entropy secrets—and computes noise-free semantic diffs between two releases without tripping over minified variable mangling (`e, t, n` -> `a, b, c`).
 
-> **Scope Boundary (Strict):** `preauth-lens` performs **100% offline static analysis** on local files and `dist/` directories only. It imports zero networking libraries (`urllib`, `http`, `socket`, `ssl` are verified absent via AST test), makes zero remote requests, and has zero third-party dependencies (Python 3.11+ standard library only).
+> **Scope Boundary (Strict — Path A Architecture):**
+> - Core engine `preauth_lens.py` performs **100% offline static analysis** on local files and `dist/` directories only. It imports zero networking libraries (`urllib`, `http`, `socket`, `ssl` are verified absent via AST test), makes zero remote requests, and has zero third-party dependencies (Python 3.11+ standard library only).
+> - Optional companion CLI `preauth_fetch.py` (`preauth-lens-fetch`) lives in a completely separate module to download a read-only same-origin static snapshot (`index.html` + `<script src>`, `<link rel="stylesheet">`, `<link rel="modulepreload">`) with DNS-resolved SSRF protection and strict file/byte caps, then optionally hands off to `preauth_lens`. It never calls `/api/` endpoints or performs brute-force discovery.
 
 ---
 
@@ -60,6 +62,35 @@ preauth-lens diff ./tests/fixtures/v1_dist ./tests/fixtures/v2_dist
 preauth-lens diff ./tests/fixtures/v1_dist ./tests/fixtures/v2_dist \
   --json diff.json \
   --html diff.html
+```
+
+---
+
+## Companion Static Asset Fetcher (`preauth-lens-fetch`)
+
+For authorized remote or local staging audits where you do not have direct access to `dist/`, use the separate `preauth-lens-fetch` CLI (`preauth_fetch.py`). It keeps the core `preauth_lens.py` engine 100% offline while safely capturing a read-only same-origin static snapshot + `snapshot-meta.json`.
+
+**Built-in Guardrails:**
+- **Same-origin static assets only:** fetches `index.html` plus same-origin `<script src>`, `<link rel="stylesheet">`, and `<link rel="modulepreload">` assets. Cross-origin links and `/api/` / `/graphql` paths are skipped and logged in `snapshot-meta.json`.
+- **Fail-closed SSRF protection:** resolves DNS and blocks private, loopback, link-local (including cloud IMDS `169.254.169.254`), CGNAT (`100.64.0.0/10`), IPv6 loopback/mapped, and cross-origin redirects by default. Pass `--allow-private` only for authorized local/lab servers.
+- **Strict resource caps:** `--max-files 20`, `--max-bytes 10485760` (10 MB), `--timeout 10`, and custom `--user-agent`.
+
+```bash
+# 1. Snapshot only (writes index.html, static assets, and snapshot-meta.json)
+preauth-lens-fetch https://staging.example.com --out ./snapshots/v1
+
+# 2. One-command fetch + preauth-lens scan + HTML/JSON report + CI gate
+preauth-lens-fetch https://staging.example.com \
+  --out ./snapshots/v1 \
+  --scan --json opsec.json --html opsec.html --fail-above 50
+
+# 3. Fetch a new release and run a noise-free semantic diff against a previous snapshot
+preauth-lens-fetch https://staging.example.com \
+  --out ./snapshots/v2 \
+  --diff ./snapshots/v1 --html diff.html
+
+# 4. Local dev/lab server testing (explicit opt-in to loopback/private IPs)
+preauth-lens-fetch http://127.0.0.1:4173 --allow-private --out ./snapshots/local --scan
 ```
 
 ---
@@ -188,14 +219,16 @@ See [docs/nginx-auth-request.conf](docs/nginx-auth-request.conf) for a complete 
 
 ```text
 preauth-lens/
-├── preauth_lens.py               # Single-file stdlib CLI (scan + diff + HTML generator)
-├── pyproject.toml                # Packaging metadata (pipx / pip console script)
+├── preauth_lens.py               # 100% offline stdlib CLI (scan + diff + HTML generator)
+├── preauth_fetch.py              # Separate read-only same-origin static fetcher (SSRF-safe)
+├── pyproject.toml                # Packaging metadata (preauth-lens + preauth-lens-fetch)
 ├── LICENSE                       # MIT License
 ├── .gitignore
 ├── docs/
 │   └── nginx-auth-request.conf   # Reference Nginx pre-auth SPA isolation config
 ├── tests/
-│   ├── test_preauth_lens.py      # Unit, mangling-invariance, XSS-safety & E2E tests
+│   ├── test_preauth_lens.py      # Unit, mangling-invariance, XSS-safety, 550KB perf & E2E tests
+│   ├── test_preauth_fetch.py     # Mock HTTP server SSRF, same-origin, cap & fetch->scan/diff tests
 │   └── fixtures/
 │       ├── v1_dist/              # Synthetic React/Vite v1 bundle
 │       └── v2_dist/              # Synthetic v2 bundle (mangled vars + API & chunk diffs)
