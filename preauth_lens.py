@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 
 SCANNABLE_EXTENSIONS = {
     ".js",
@@ -37,6 +37,33 @@ SCANNABLE_EXTENSIONS = {
 
 ASSET_EXTENSIONS = {".js", ".mjs", ".css"}
 
+HIGH_SIGNAL_ROLES = {
+    "superadmin",
+    "super_admin",
+    "root",
+    "admin",
+    "sysadmin",
+    "kurum_admin",
+    "tenant_admin",
+    "yonetici",
+    "kurum",
+    "tenant",
+    "yetkili",
+    "moderator",
+    "auditor",
+    "okuyucu",
+}
+
+AMBIGUOUS_ROLES = {
+    "owner",
+    "staff",
+    "editor",
+    "viewer",
+    "operator",
+    "analyst",
+    "member",
+}
+
 PRIVILEGED_ROLES = {
     "superadmin",
     "super_admin",
@@ -50,19 +77,7 @@ PRIVILEGED_ROLES = {
     "staff",
 }
 
-KNOWN_ROLES = PRIVILEGED_ROLES | {
-    "kurum",
-    "tenant",
-    "yetkili",
-    "moderator",
-    "editor",
-    "auditor",
-    "operator",
-    "okuyucu",
-    "viewer",
-    "analyst",
-    "member",
-}
+KNOWN_ROLES = HIGH_SIGNAL_ROLES | AMBIGUOUS_ROLES
 
 INTERNAL_ROUTE_SEGMENTS = {
     "admin",
@@ -132,6 +147,7 @@ STATIC_PATH_PREFIXES = {
     "media",
     "locales",
     "i18n",
+    "docs",
     "node_modules",
     "src",
     "chunks",
@@ -139,6 +155,26 @@ STATIC_PATH_PREFIXES = {
     "@vite",
     "@fs",
     "@react-refresh",
+}
+
+NON_API_DOMAINS = {
+    "w3.org",
+    "mozilla.org",
+    "reactjs.org",
+    "react.dev",
+    "github.com",
+    "githubusercontent.com",
+    "npmjs.com",
+    "schema.org",
+    "openxmlformats.org",
+    "purl.org",
+    "googleapis.com",
+    "gstatic.com",
+    "cloudflare.com",
+    "jsdelivr.net",
+    "unpkg.com",
+    "example.org",
+    "wikipedia.org",
 }
 
 MIME_TOP_LEVEL_TYPES = {
@@ -154,7 +190,17 @@ MIME_TOP_LEVEL_TYPES = {
 }
 
 RE_ROUTER_BEFORE = re.compile(
-    r"""(?:\b(?:path|to|route|redirectTo|href)\s*[:=]\s*|\b(?:navigate|push|replace)\s*\(\s*)$"""
+    r"""(?:\b(?:path|pathname|to|from|route|redirectTo|href|link|fallback)\s*[:=]\s*|\b(?:navigate|push|replace)\s*\(\s*)$"""
+)
+
+RE_HTTP_CALL_BEFORE = re.compile(
+    r"""(?:\bfetch|\baxios|\.\s*(?:get|post|put|patch|delete|head|options|request))\s*\(\s*$|\b(?:apiUrl|baseURL|endpoint)\s*[:=]\s*$""",
+    re.IGNORECASE,
+)
+
+RE_CLIENT_REL_ENDPOINT = re.compile(
+    r"""\.\s*(?P<method>get|post|put|patch|delete)\s*\(\s*(?:"(?P<dq>[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9_./:?&=%${}-]{1,200})"|'(?P<sq>[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9_./:?&=%${}-]{1,200})'|`(?P<bq>[a-z][a-z0-9_-]{1,31}/[A-Za-z0-9_./:?&=%${}-]{1,200})`)""",
+    re.IGNORECASE,
 )
 
 RE_HTTP_METHOD_PROP = re.compile(
@@ -201,6 +247,10 @@ RE_ROLE_CMP_BEFORE = re.compile(r"(?:===?|!==?)\s*$")
 RE_ROLE_CMP_AFTER = re.compile(r"^\s*(?:===?|!==?)")
 RE_ROLE_CASE_BEFORE = re.compile(r"\bcase\s*$")
 RE_ROLE_CALL_BEFORE = re.compile(r"(?:\.(?:includes|has|indexOf)|\bhasRole)\s*\(\s*$")
+RE_EXPLICIT_ROLE_BEFORE = re.compile(
+    r"""(?:\b(?:role|roles|userRole|currentRole|accountRole|allowedRoles|requiredRoles)\b[^;{}\n]{0,30}|\bhasRole\s*\(\s*)$""",
+    re.IGNORECASE,
+)
 RE_RESOURCE_KEY_BEFORE = re.compile(
     r"""(?:["'`](?P<qkey>[A-Za-z0-9_./:-]{2,64})["'`]|\b(?P<ikey>[A-Za-z_][A-Za-z0-9_-]{1,63}))\s*:\s*$"""
 )
@@ -339,7 +389,7 @@ RE_SOURCEMAP_URL = re.compile(
 )
 
 RE_NAMED_SECRET = re.compile(
-    r"""\b(?P<key>api[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|signing[_-]?key|bearer[_-]?token)\b\s*[:=]\s*(?P<q>["'`])(?P<val>[^"'`\s]{16,128})(?P=q)""",
+    r"""\b(?P<key>api[_-]?key|secret[_-]?key|client[_-]?secret|private[_-]?key|auth[_-]?token|access[_-]?token|signing[_-]?key|bearer[_-]?token|webhook[_-]?secret|supabase[_-]?(?:anon[_-]?)?key|encryption[_-]?key|master[_-]?key|jwt[_-]?secret|session[_-]?secret|sentry[_-]?dsn)\b\s*[:=]\s*(?P<q>["'`])(?P<val>[^"'`\s]{16,160})(?P=q)""",
     re.IGNORECASE,
 )
 
@@ -347,10 +397,44 @@ RE_PREFIXED_TOKEN_ANCHOR = re.compile(
     r"""_(?:live|test|prod|secret|tok|key)_[A-Za-z0-9_-]{16,80}\b"""
 )
 
-RE_TOKEN_PREFIX_LEFT = re.compile(r"\b([a-z]{2,10})$")
+RE_TOKEN_PREFIX_LEFT = re.compile(r"\b([A-Za-z]{2,10})$")
 
 RE_JWT = re.compile(
     r"""\b(?P<val>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"""
+)
+
+RE_AWS_KEY = re.compile(r"\b(?P<val>(?:AKIA|ASIA)[0-9A-Z]{16})\b")
+RE_GCP_API_KEY = re.compile(r"\b(?P<val>AIza[0-9A-Za-z_-]{35})\b")
+RE_GITHUB_TOKEN = re.compile(
+    r"\b(?P<val>(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}))\b"
+)
+RE_SLACK_TOKEN = re.compile(r"\b(?P<val>xox[baprs]-[0-9A-Za-z-]{10,})\b")
+RE_STRIPE_KEY = re.compile(r"\b(?P<val>(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b")
+RE_PEM_PRIVATE_KEY = re.compile(
+    r"(?P<val>-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----)"
+)
+
+PLACEHOLDER_SUBSTRINGS = (
+    "placeholder",
+    "changeme",
+    "change_me",
+    "change-me",
+    "your_api",
+    "your-api",
+    "your_key",
+    "your-key",
+    "your_secret",
+    "your-secret",
+    "example",
+    "dummy",
+    "replace_me",
+    "replace-me",
+    "insert_here",
+    "not_set",
+    "not-set",
+    "xxxxxx",
+    "00000000",
+    "12345678",
 )
 
 
@@ -546,8 +630,16 @@ def _is_valid_relative_endpoint(
     return True
 
 
+def _is_non_api_domain(raw_url: str) -> bool:
+    m = re.match(r"^https?://([^/?#:]+)", raw_url, re.IGNORECASE)
+    if not m:
+        return True
+    host = m.group(1).lower()
+    return any(host == d or host.endswith("." + d) for d in NON_API_DOMAINS)
+
+
 def extract_api_surface(text: str) -> dict[str, Any]:
-    """Extractor 1: API endpoints (explicit + base-URL relative), HTTP methods, and query params."""
+    """Extractor 1: API endpoints (explicit, HTTP-context full URLs, and relative REST paths)."""
     endpoints: dict[str, dict[str, set[str]]] = {}
 
     for match in RE_API_CANDIDATE.finditer(text):
@@ -560,21 +652,37 @@ def extract_api_surface(text: str) -> dict[str, Any]:
         is_explicit = bool(RE_API_PATH.match(val_path))
 
         if not is_explicit:
-            if val_path.startswith(("http://", "https://")):
-                continue
-            norm_path, q_params = _normalize_api_endpoint(val_path)
             methods = _infer_http_methods(text, match.start(), match.end())
-            before = text[max(0, match.start() - 40) : match.start()]
+            before = text[max(0, match.start() - 50) : match.start()]
             after = text[match.end() : min(len(text), match.end() + 20)]
-            if not _is_valid_relative_endpoint(
-                norm_path=norm_path,
-                has_base_var=has_base_var,
-                has_http_method=bool(methods),
-                has_query_params=bool(q_params),
-                before=before,
-                after=after,
-            ):
-                continue
+
+            if val_path.startswith(("http://", "https://")):
+                # Full URL without /api/ prefix: accept ONLY in explicit HTTP call context
+                if _is_non_api_domain(val_path):
+                    continue
+                if not (methods or RE_HTTP_CALL_BEFORE.search(before)):
+                    continue
+                norm_path, q_params = _normalize_api_endpoint(val_path)
+                if not _is_valid_relative_endpoint(
+                    norm_path=norm_path,
+                    has_base_var=True,
+                    has_http_method=True,
+                    has_query_params=bool(q_params),
+                    before="",
+                    after="",
+                ):
+                    continue
+            else:
+                norm_path, q_params = _normalize_api_endpoint(val_path)
+                if not _is_valid_relative_endpoint(
+                    norm_path=norm_path,
+                    has_base_var=has_base_var,
+                    has_http_method=bool(methods),
+                    has_query_params=bool(q_params),
+                    before=before,
+                    after=after,
+                ):
+                    continue
         else:
             norm_path, q_params = _normalize_api_endpoint(val_path)
             methods = _infer_http_methods(text, match.start(), match.end())
@@ -584,6 +692,29 @@ def extract_api_surface(text: str) -> dict[str, Any]:
         )
         entry["methods"].update(methods)
         entry["query_params"].update(q_params)
+
+    # Leading-slash-less relative REST paths strictly inside HTTP client calls: client.get("users/list")
+    if any(k in text for k in (".get(", ".post(", ".put(", ".patch(", ".delete(")):
+        for m in RE_CLIENT_REL_ENDPOINT.finditer(text):
+            raw_rel = (m.group("dq") or m.group("sq") or m.group("bq") or "").strip()
+            if not raw_rel:
+                continue
+            method = m.group("method").upper()
+            norm_path, q_params = _normalize_api_endpoint("/" + raw_rel)
+            if not _is_valid_relative_endpoint(
+                norm_path=norm_path,
+                has_base_var=False,
+                has_http_method=True,
+                has_query_params=bool(q_params),
+                before="",
+                after="",
+            ):
+                continue
+            entry = endpoints.setdefault(
+                norm_path, {"methods": set(), "query_params": set()}
+            )
+            entry["methods"].add(method)
+            entry["query_params"].update(q_params)
 
     serialized = {
         path: {
@@ -732,27 +863,75 @@ def extract_rbac(text: str) -> dict[str, Any]:
         if perms:
             permission_matrix.setdefault(role, set()).update(perms)
 
-    # 2. Fast role-literal anchored structural checks (independent of variable/property names)
+    # 2. Fast role-literal anchored structural checks with 2-tier confidence
+    #    Ambiguous UI words (editor, viewer, owner, staff, member, operator, analyst)
+    #    require explicit role context or same-statement / same-switch co-occurrence
+    #    with a high-signal role (never bleeding across unrelated function blocks).
+    present_high_signal = [r for r in present_roles if r in HIGH_SIGNAL_ROLES]
+    high_signal_re = (
+        re.compile(
+            rf"""["'`](?:{"|".join(re.escape(r) for r in present_high_signal)})["'`]""",
+            re.IGNORECASE,
+        )
+        if present_high_signal
+        else None
+    )
+
+    def _bounded_window(pos_start: int, pos_end: int, stop_chars: str, radius: int = 120) -> str:
+        l_bound = max(0, pos_start - radius)
+        l_pos = pos_start
+        while l_pos > l_bound and text[l_pos - 1] not in stop_chars:
+            l_pos -= 1
+        r_bound = min(len(text), pos_end + radius)
+        r_pos = pos_end
+        while r_pos < r_bound and text[r_pos] not in stop_chars:
+            r_pos += 1
+        return text[l_pos:r_pos]
+
+    def _ambiguous_role_allowed(
+        match_start: int, match_end: int, before_s: str, *, is_switch_case: bool = False
+    ) -> bool:
+        if RE_EXPLICIT_ROLE_BEFORE.search(before_s):
+            return True
+        if high_signal_re is None:
+            return False
+        stops = "{}" if is_switch_case else "{};\n"
+        local_ctx = _bounded_window(match_start, match_end, stops, radius=120)
+        return bool(high_signal_re.search(local_ctx))
+
     for m in re_role_lit.finditer(text):
         if text[m.start()] != text[m.end() - 1]:
             continue
         role = m.group("role").lower()
+        is_ambiguous = role in AMBIGUOUS_ROLES
         before = text[max(0, m.start() - 60) : m.start()]
         after = text[m.end() : min(len(text), m.end() + 60)]
 
         # 2a. Any-variable comparison: e === 'admin' || e === 'tenant', 'admin' !== t
         if RE_ROLE_CMP_BEFORE.search(before) or RE_ROLE_CMP_AFTER.search(after):
-            roles.add(role)
+            if role not in roles and (
+                not is_ambiguous or _ambiguous_role_allowed(m.start(), m.end(), before)
+            ):
+                roles.add(role)
             continue
 
         # 2b. Switch case: case 'admin': or minified case"viewer":
         if RE_ROLE_CASE_BEFORE.search(before) and after.lstrip().startswith(":"):
-            roles.add(role)
+            if role not in roles and (
+                not is_ambiguous
+                or _ambiguous_role_allowed(
+                    m.start(), m.end(), before, is_switch_case=True
+                )
+            ):
+                roles.add(role)
             continue
 
         # 2c. Membership check call: _s.has('admin'), t.includes(`tenant`), hasRole("admin")
         if RE_ROLE_CALL_BEFORE.search(before):
-            roles.add(role)
+            if role not in roles and (
+                not is_ambiguous or _ambiguous_role_allowed(m.start(), m.end(), before)
+            ):
+                roles.add(role)
             continue
 
         # 2d. Structural role array or resource->roles map:
@@ -770,17 +949,25 @@ def extract_rbac(text: str) -> dict[str, Any]:
             if not matched_roles or (len(matched_roles) * 2) < len(items):
                 continue
 
+            pre_arr = text[max(0, l_idx - 80) : l_idx]
+            has_high_signal = any(r in HIGH_SIGNAL_ROLES for r in matched_roles)
+            key_m = RE_RESOURCE_KEY_BEFORE.search(pre_arr)
+            key_name = (
+                (key_m.group("qkey") or key_m.group("ikey") or "").strip()
+                if key_m
+                else ""
+            )
+            explicit_role_arr = key_name.lower() in ROLE_PROP_SKIP_KEYS
+            if not has_high_signal and not explicit_role_arr:
+                continue
+
             roles.update(matched_roles)
 
-            pre_arr = text[max(0, l_idx - 80) : l_idx]
-            key_m = RE_RESOURCE_KEY_BEFORE.search(pre_arr)
-            if key_m:
-                res_key = (key_m.group("qkey") or key_m.group("ikey") or "").strip()
-                if res_key and res_key.lower() not in ROLE_PROP_SKIP_KEYS:
-                    for r_name in matched_roles:
-                        permission_matrix.setdefault(r_name, set()).add(
-                            f"resource:{res_key}"
-                        )
+            if key_name and key_name.lower() not in ROLE_PROP_SKIP_KEYS:
+                for r_name in matched_roles:
+                    permission_matrix.setdefault(r_name, set()).add(
+                        f"resource:{key_name}"
+                    )
 
     privileged = sorted(r for r in roles if r in PRIVILEGED_ROLES)
 
@@ -897,13 +1084,55 @@ def extract_infra_leaks(text: str) -> dict[str, list[str]]:
             if is_valid_ipv4(candidate):
                 internal_net.add(candidate)
 
-    # Suffix-anchored internal host extraction (zero backtracking on 500 KB+ minified JS)
+    # Suffix-anchored internal host extraction restricted to URL/quoted string context
+    # (prevents false positives on JS property access like e.internal, t.local, dayjs.local())
     if any(tld in lower_text for tld in (".internal", ".local", ".corp", ".lan")):
+        text_len = len(text)
         for m in RE_INTERNAL_TLD.finditer(text):
-            left_slice = text[max(0, m.start() - 120) : m.start()]
-            prefix_m = RE_HOST_PREFIX.search(left_slice)
-            if prefix_m:
-                internal_net.add(prefix_m.group(0) + m.group(0))
+            end_pos = m.end()
+            after_ch = text[end_pos] if end_pos < text_len else ""
+            # Reject method calls (dayjs.local()) and deeper JS property chains (e.internal.foo)
+            if after_ch in ("(", "."):
+                continue
+
+            # Fast O(host_len) backward scan instead of regex slice on thousands of JS property hits
+            idx = m.start()
+            limit = max(0, idx - 120)
+            while idx > limit and (text[idx - 1].isalnum() or text[idx - 1] in "-."):
+                idx -= 1
+            if idx == m.start():
+                continue
+
+            # Check optional http:// or https:// scheme right before hostname
+            scheme_start = idx
+            if idx >= 8 and text[idx - 8 : idx].lower() == "https://":
+                scheme_start = idx - 8
+            elif idx >= 7 and text[idx - 7 : idx].lower() == "http://":
+                scheme_start = idx - 7
+
+            if scheme_start < idx:
+                internal_net.add(text[scheme_start:end_pos])
+                continue
+
+            # Bare hostname without http(s):// must sit inside a string literal and not be a 1-char minified var
+            prefix = text[idx : m.start()]
+            first_label = prefix.split(".", 1)[0]
+            has_port = ":" in m.group(0)
+            if len(first_label) < 2 and not has_port:
+                continue
+
+            char_before = text[idx - 1] if idx > 0 else ""
+            if char_before in ('"', "'", "`"):
+                if after_ch in ('"', "'", "`", "/", "?", "#", " ", "\t", ",", ";", ""):
+                    internal_net.add(text[idx:end_pos])
+            elif char_before in ("@", " ", "\t", "/", "=", ","):
+                line_left = text[max(0, idx - 120) : idx].rsplit("\n", 1)[-1]
+                line_right = text[end_pos : min(text_len, end_pos + 120)].split("\n", 1)[0]
+                if any(
+                    (line_left.count(q) % 2 == 1 and q in line_right)
+                    for q in ('"', "'", "`")
+                ):
+                    internal_net.add(text[idx:end_pos])
 
     if "localhost:" in lower_text or "127.0.0.1:" in text:
         for m in RE_LOCALHOST_PORT.finditer(text):
@@ -928,8 +1157,23 @@ def extract_infra_leaks(text: str) -> dict[str, list[str]]:
     }
 
 
+def _is_placeholder_secret(val: str) -> bool:
+    """Filter obvious placeholder strings and plain lowercase snake/kebab English phrases."""
+    low = val.lower()
+    if any(tok in low for tok in PLACEHOLDER_SUBSTRINGS):
+        return True
+    # Plain lowercase snake_case/kebab-case phrase with no digits/uppercase (e.g. "my_dev_secret_value")
+    if (
+        ("_" in val or "-" in val)
+        and not any(ch.isdigit() or ch.isupper() for ch in val)
+        and re.match(r"^[a-z_-]+$", val)
+    ):
+        return True
+    return False
+
+
 def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[dict[str, Any]]]:
-    """Extractor 7: sourceMappingURL directives and high-entropy secret/token candidates."""
+    """Extractor 7: sourceMappingURL directives and high-signal / high-entropy secret candidates."""
     source_maps: list[dict[str, Any]] = []
     secrets: list[dict[str, Any]] = []
     seen_secret_hashes: set[str] = set()
@@ -939,12 +1183,28 @@ def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[d
             target_map = m.group(1).strip()
             source_maps.append({"file": rel_path, "source_map": target_map, "kind": "directive"})
 
+    structured_kinds = {
+        "jwt",
+        "aws_key",
+        "gcp_api_key",
+        "github_token",
+        "slack_token",
+        "stripe_key",
+        "pem_private_key",
+    }
+
     def _record_secret(kind: str, raw_val: str, key_name: str | None = None) -> None:
-        if raw_val.startswith(("http://", "https://", "/")):
-            return
+        if kind != "pem_private_key" and raw_val.startswith(("http://", "https://", "/")):
+            # Allow Sentry DSN URLs only when explicitly paired with a dsn key and credentials
+            if not (key_name and "dsn" in key_name.lower() and "@" in raw_val):
+                return
         ent = round(shannon_entropy(raw_val), 2)
-        if kind != "jwt" and ent < 3.5:
-            return
+        if kind not in structured_kinds:
+            if _is_placeholder_secret(raw_val):
+                return
+            min_ent = 4.0 if kind == "named_secret" else 3.8
+            if ent < min_ent:
+                return
         digest = sha256_bytes(raw_val.encode("utf-8"))[:16]
         if digest in seen_secret_hashes:
             return
@@ -960,6 +1220,31 @@ def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[d
         if key_name:
             entry["key"] = key_name
         secrets.append(entry)
+
+    # High-signal provider secret formats (literal-anchored, zero backtracking)
+    if "AKIA" in text or "ASIA" in text:
+        for m in RE_AWS_KEY.finditer(text):
+            _record_secret("aws_key", m.group("val"))
+
+    if "AIza" in text:
+        for m in RE_GCP_API_KEY.finditer(text):
+            _record_secret("gcp_api_key", m.group("val"))
+
+    if any(k in text for k in ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")):
+        for m in RE_GITHUB_TOKEN.finditer(text):
+            _record_secret("github_token", m.group("val"))
+
+    if "xox" in text:
+        for m in RE_SLACK_TOKEN.finditer(text):
+            _record_secret("slack_token", m.group("val"))
+
+    if any(k in text for k in ("sk_live_", "sk_test_", "rk_live_", "rk_test_")):
+        for m in RE_STRIPE_KEY.finditer(text):
+            _record_secret("stripe_key", m.group("val"))
+
+    if "PRIVATE KEY-----" in text:
+        for m in RE_PEM_PRIVATE_KEY.finditer(text):
+            _record_secret("pem_private_key", m.group("val"))
 
     lower_text = text.lower()
     if any(
@@ -984,6 +1269,14 @@ def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[d
             "bearertoken",
             "bearer_token",
             "bearer-token",
+            "supabase",
+            "encryption",
+            "masterkey",
+            "master_key",
+            "master-key",
+            "sentry_dsn",
+            "sentry-dsn",
+            "sentrydsn",
         )
     ):
         for m in RE_NAMED_SECRET.finditer(text):

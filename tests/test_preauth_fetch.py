@@ -1,11 +1,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -25,6 +27,7 @@ class _MockSPAServer:
     ) -> None:
         self.routes = routes
         self.requests_seen: list[tuple[str, str]] = []  # (path, user_agent)
+        self.hosts_seen: list[str] = []
 
         outer = self
 
@@ -32,6 +35,7 @@ class _MockSPAServer:
             def do_GET(self) -> None:  # noqa: N802
                 ua = self.headers.get("User-Agent", "")
                 outer.requests_seen.append((self.path, ua))
+                outer.hosts_seen.append(self.headers.get("Host", ""))
                 clean_path = self.path.split("?", 1)[0]
                 entry = outer.routes.get(clean_path)
                 if entry is None:
@@ -102,8 +106,13 @@ class TestSSRFProtection(unittest.TestCase):
             "http://192.168.1.50/",
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.10/",
+            "http://192.0.2.10/",
+            "http://224.0.0.1/",
+            "http://0.0.0.0/",
             "http://[::1]:8000/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::1]/",
+            "http://[2002::1]/",
             "file:///etc/passwd",
             "ftp://example.com/bundle.js",
         ]
@@ -111,6 +120,67 @@ class TestSSRFProtection(unittest.TestCase):
             with self.subTest(url=url):
                 with self.assertRaises(pf.SSRFBlockedError):
                     pf.validate_url_ssrf(url, allow_private=False)
+
+        # Public IPs must pass fail-closed is_global check
+        self.assertFalse(pf._is_non_public_ip("93.184.216.34"))
+        self.assertFalse(pf._is_non_public_ip("2606:2800:220:1:248:1893:25c8:1946"))
+
+    def test_dns_rebinding_toctou_prevented_by_ip_pinning(self) -> None:
+        """
+        Simulate a TTL=0 DNS rebinding attack where 1st DNS lookup returns 127.0.0.1
+        and 2nd lookup would return 169.254.169.254. Verify getaddrinfo is called ONLY
+        once, socket.create_connection dials the pinned IP directly, and Host header
+        preserves the original domain name.
+        """
+        routes = {"/": (200, "text/html", b"<!doctype html><html><body>ok</body></html>")}
+        with _MockSPAServer(routes) as srv:
+            dns_calls = 0
+            dialed_targets: list[tuple[str, int]] = []
+            real_connect_pinned = pf._connect_pinned_ip
+
+            def fake_getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[object]:
+                nonlocal dns_calls
+                dns_calls += 1
+                ip = "127.0.0.1" if dns_calls == 1 else "169.254.169.254"
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+            def spy_connect_pinned(pinned_ip: str, port: int, timeout: float) -> socket.socket:
+                dialed_targets.append((pinned_ip, port))
+                return real_connect_pinned(pinned_ip, port, timeout)
+
+            with (
+                mock.patch("preauth_fetch.socket.getaddrinfo", side_effect=fake_getaddrinfo),
+                mock.patch("preauth_fetch._connect_pinned_ip", side_effect=spy_connect_pinned),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                meta = pf.fetch_snapshot(
+                    f"http://rebind.example:{srv.port}/",
+                    Path(tmp) / "pinned_snap",
+                    allow_private=True,
+                )
+                self.assertEqual(meta["total_files"], 1)
+                self.assertEqual(dns_calls, 1)
+                self.assertEqual(dialed_targets, [("127.0.0.1", srv.port)])
+                self.assertEqual(srv.hosts_seen, [f"rebind.example:{srv.port}"])
+
+    def test_pinned_https_connection_preserves_sni_hostname(self) -> None:
+        fake_raw = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = mock.MagicMock()
+
+        with mock.patch("preauth_fetch._connect_pinned_ip", return_value=fake_raw) as m_conn:
+            conn = pf._PinnedHTTPSConnection(
+                host="secure.example.com",
+                port=443,
+                pinned_ip="93.184.216.34",
+                timeout=5.0,
+                context=fake_ctx,
+            )
+            conn.connect()
+            m_conn.assert_called_once_with("93.184.216.34", 443, 5.0)
+            fake_ctx.wrap_socket.assert_called_once_with(
+                fake_raw, server_hostname="secure.example.com"
+            )
 
     def test_loopback_mock_server_blocked_by_default_zero_requests_sent(self) -> None:
         routes = _routes_from_fixture(V1_DIST)
@@ -320,6 +390,68 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                     {"/api/admin/system/backup"},
                 )
                 self.assertIn("SEMANTIC DIFF", diff_html.read_text(encoding="utf-8"))
+
+    def test_follow_chunks_downloads_lazy_vite_map_deps_and_scans_them(self) -> None:
+        routes = _routes_from_fixture(V1_DIST)
+        # Add lazy chunks referenced ONLY inside index-A1B2C3D4.js (__vite__mapDeps), NOT in index.html
+        routes["/assets/admin-panel-DEADBEEF.js"] = (
+            200,
+            "application/javascript; charset=utf-8",
+            (
+                'import"./deep-vault-CAFEBABE.js";'
+                'export const x=()=>fetch("/api/admin/super-secret-export","POST");'
+            ).encode("utf-8"),
+        )
+        routes["/assets/deep-vault-CAFEBABE.js"] = (
+            200,
+            "application/javascript; charset=utf-8",
+            b'export const y=()=>fetch("/api/admin/vault-rotate","DELETE");',
+        )
+
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                snap_no_chunks = tmp_dir / "no_chunks"
+                snap_with_chunks = tmp_dir / "with_chunks"
+                scan_json = tmp_dir / "chunks_scan.json"
+
+                # 1. Default (without --follow-chunks): only index.html + 3 direct HTML assets = 4 files
+                meta_default = pf.fetch_snapshot(
+                    f"{srv.base_url}/", snap_no_chunks, allow_private=True, follow_chunks=False
+                )
+                self.assertEqual(meta_default["total_files"], 4)
+                self.assertFalse((snap_no_chunks / "assets" / "admin-panel-DEADBEEF.js").exists())
+
+                # 2. With --follow-chunks via CLI + --scan: discovers both 1st-hop and 2nd-hop lazy chunks
+                proc = self._run_fetch_cli(
+                    f"{srv.base_url}/",
+                    "--allow-private",
+                    "--follow-chunks",
+                    "--out",
+                    str(snap_with_chunks),
+                    "--scan",
+                    "--json",
+                    str(scan_json),
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertTrue((snap_with_chunks / "assets" / "admin-panel-DEADBEEF.js").exists())
+                self.assertTrue((snap_with_chunks / "assets" / "deep-vault-CAFEBABE.js").exists())
+
+                meta_chunks = json.loads(
+                    (snap_with_chunks / "snapshot-meta.json").read_text(encoding="utf-8")
+                )
+                self.assertTrue(meta_chunks["follow_chunks"])
+                self.assertEqual(meta_chunks["total_files"], 6)
+
+                scan_payload = json.loads(scan_json.read_text(encoding="utf-8"))
+                self.assertIn(
+                    "/api/admin/super-secret-export",
+                    scan_payload["findings"]["api_endpoints"],
+                )
+                self.assertIn(
+                    "/api/admin/vault-rotate",
+                    scan_payload["findings"]["api_endpoints"],
+                )
 
 
 if __name__ == "__main__":

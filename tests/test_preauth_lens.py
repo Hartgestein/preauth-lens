@@ -522,7 +522,8 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.2.0")
+        self.assertEqual(meta["project"]["version"], "1.3.0")
+        self.assertEqual(pl.VERSION, "1.3.0")
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
@@ -697,7 +698,7 @@ class TestV110RealWorldUpgrades(unittest.TestCase):
         js = (
             'var _r={"settings":["admin"],"audit-logs":["superadmin","admin"]};\n'
             'if(e===\'admin\'||e===\'tenant\'){}\n'
-            'switch(t){case"viewer":break;}\n'
+            'switch(t){case"admin":case"viewer":break;}\n'
             'const _s=new Set(["admin-keys","bulk-export","ai-triage"]);\n'
             'const _f={enableShadowMode:!0,"beta-billing":true};\n'
             'const _roles=new Set(["admin","superadmin","operator"]);\n'
@@ -834,6 +835,104 @@ class TestV110RealWorldUpgrades(unittest.TestCase):
             diff_html = pl.render_html_report(diff_res)
             self.assertIn("banner-warn", diff_html)
             self.assertIn("WARNING", diff_html)
+
+
+class TestV130PrecisionUpgrades(unittest.TestCase):
+    def test_internal_tld_ignores_js_property_access_and_keeps_real_hosts(self) -> None:
+        js = (
+            "function f(e,t){return e.internal||t.local||this.internal||dayjs.local()||obj.internal.state}\n"
+            'const a="https://auth-svc.corp.internal";\n'
+            'const b="db-primary.local:5432";\n'
+            'const c="Connect to cache-01.internal for metrics";\n'
+        )
+        infra = pl.extract_infra_leaks(js)
+        net = infra["internal_net"]
+        self.assertIn("https://auth-svc.corp.internal", net)
+        self.assertIn("db-primary.local:5432", net)
+        self.assertIn("cache-01.internal", net)
+        for fp in ("e.internal", "t.local", "this.internal", "dayjs.local", "obj.internal"):
+            self.assertNotIn(fp, net)
+
+    def test_secret_scanner_provider_patterns_and_placeholder_filtering(self) -> None:
+        # Assemble synthetic provider tokens at runtime to avoid false triggers in static scanners
+        aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+        gcp_key = "AIza" + "SyB9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS9A"
+        gh_tok = "ghp_" + "9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS8uN2mZ"
+        slack_tok = "xoxb-" + "1234567890-9876543210-AbCdEfGhIjKlMnOp"
+        stripe_key = "sk_live_" + "9xK4mQ7vR2nL8pW3zT6yB5cF"
+        pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        sentry_dsn = "https://9xK4mQ7vR2nL8pW3@o12345.ingest.sentry.io/999"
+
+        js = (
+            f'const a="{aws_key}";\n'
+            f'const b="{gcp_key}";\n'
+            f'const c="{gh_tok}";\n'
+            f'const d="{slack_tok}";\n'
+            f'const e="{stripe_key}";\n'
+            f'const f="{pem_hdr}\\nMIIE...";\n'
+            f'const g={{sentry_dsn:"{sentry_dsn}"}};\n'
+            'const p1={secret_key:"placeholder_change_me_in_prod"};\n'
+            'const p2={apiKey:"your_api_key_here_example"};\n'
+            'const p3={apiKey:"my_super_secret_development_value"};\n'
+        )
+        res = pl.extract_sourcemaps_and_secrets(js, "assets/app.js")
+        kinds = {s["kind"] for s in res["secrets"]}
+        self.assertEqual(
+            kinds,
+            {
+                "aws_key",
+                "gcp_api_key",
+                "github_token",
+                "slack_token",
+                "stripe_key",
+                "pem_private_key",
+                "named_secret",
+            },
+        )
+        self.assertEqual(len(res["secrets"]), 7)
+
+    def test_rbac_two_tier_confidence_prevents_ui_word_false_positives(self) -> None:
+        # Pure UI component words without role context must yield 0 RBAC roles
+        ui_js = (
+            'function Panel(mode,viewType,slot){'
+            'if(mode==="editor"||viewType==="viewer"||slot==="owner"||slot==="staff")return 1;'
+            'const tabs=["editor","preview"];return tabs.length}'
+        )
+        ui_rbac = pl.extract_rbac(ui_js)
+        self.assertEqual(ui_rbac["roles"], [])
+        self.assertEqual(ui_rbac["privileged_roles"], [])
+
+        # Genuine RBAC contexts MUST still capture ambiguous roles
+        real_rbac_js = (
+            'function check(user){if(user.role==="viewer"||hasRole("editor"))return!0}\n'
+            'const perms={owner:["billing:manage"]};\n'
+            'const allow=["admin","staff"];\n'
+        )
+        real_rbac = pl.extract_rbac(real_rbac_js)
+        self.assertEqual(
+            real_rbac["roles"], ["admin", "editor", "owner", "staff", "viewer"]
+        )
+        self.assertEqual(real_rbac["privileged_roles"], ["admin", "owner", "staff"])
+
+    def test_api_context_aware_full_urls_relative_client_calls_and_noise_filter(self) -> None:
+        js = (
+            'fetch("https://backend.example.com/users/list");\n'
+            'client.get("users/profile?expand=roles");\n'
+            'api.post(`alerts/${e}/ack`);\n'
+            'const nav={link:"/admin/users",guide:"/docs/getting-started"};\n'
+            'const ref="https://reactjs.org/docs/hooks";\n'
+            'const svg="http://www.w3.org/2000/svg";\n'
+        )
+        apis = pl.extract_api_surface(js)
+        self.assertIn("/users/list", apis)
+        self.assertIn("/users/profile", apis)
+        self.assertEqual(apis["/users/profile"]["methods"], ["GET"])
+        self.assertEqual(apis["/users/profile"]["query_params"], ["expand"])
+        self.assertIn("/alerts/{param}/ack", apis)
+        self.assertEqual(apis["/alerts/{param}/ack"]["methods"], ["POST"])
+
+        for noise in ("/admin/users", "/docs/getting-started", "/docs/hooks", "/2000/svg"):
+            self.assertNotIn(noise, apis)
 
 
 if __name__ == "__main__":

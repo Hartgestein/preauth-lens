@@ -13,9 +13,9 @@ Modern React/Vite Single Page Applications (SPAs) often ship the entire applicat
 ## Key Capabilities
 
 - **`scan` (Single Bundle or `dist/` Audit):**
-  - Extracts explicit `/api/*`, `/v1/*`, `/graphql` endpoints **and** relative/base-URL multi-segment REST paths (filtering static assets and MIME types), inferred HTTP methods (`GET/POST/PUT/PATCH/DELETE`), and query parameter keys across `'...'`, `"..."`, and backtick `` `...` `` literals (normalizing `${var}` to `{param}`).
+  - Extracts explicit `/api/*`, `/v1/*`, `/graphql` endpoints, HTTP-context full backend URLs (`fetch("https://...")`), and relative REST paths (including `client.get("users/list")`) while filtering static assets, MIME types, and navigation links across `'...'`, `"..."`, and backtick `` `...` `` literals.
   - Catalogs Vite chunk manifests (`__vite__mapDeps`), hashed asset bundles (including Vite 5+ 8-char `base64url` hashes with `-`/`_`, e.g. `Alerts-Cc3G-jA-.js`), and SHA-256 content hashes.
-  - Detects frontend SPA routes (highlighting internal/privileged paths such as `/admin/*`, `/modules/*`, `/internal/*`), minify-independent structural RBAC role & resource/permission maps (English & Turkish pattern support), feature flags (including minified `new Set([...])` and boolean flag maps), internal SQL/CLI/RFC1918 leaks, `sourceMappingURL`/`.map` files, and high-entropy secret candidates (redacted in reports).
+  - Detects frontend SPA routes (highlighting internal/privileged paths such as `/admin/*`, `/modules/*`, `/internal/*`), 2-tier minify-independent RBAC role & resource/permission maps (English & Turkish patterns, suppressing generic UI-word false positives like `mode === "editor"`), feature flags (including minified `new Set([...])` and boolean flag maps), quote/URL-validated internal infra/CLI/DB leaks, `sourceMappingURL`/`.map` files, and secrets (AWS, GCP/Firebase, GitHub, Slack, Stripe, PEM private keys, JWT, Sentry DSN, and placeholder-filtered `H >= 4.0` keys).
   - Produces a weighted **0-100 OPSEC Risk Score**, actionable Blue Team remediation steps, and explicit `WARNING` banners if a target contains 0 supported build files.
 - **`diff` (Noise-Free Semantic JS Diff):**
   - Ignores esbuild/Rollup minified identifier mangling (`e,t,n` -> `a,b,c`) and Vite chunk hash rotation (`index-A1B2C3D4.js` -> `index-E5F6G7H8.js`, `Alerts-Cc3G-jA-.js` -> `Alerts-Xy9Z_kB-.js`).
@@ -71,26 +71,28 @@ preauth-lens diff ./tests/fixtures/v1_dist ./tests/fixtures/v2_dist \
 For authorized remote or local staging audits where you do not have direct access to `dist/`, use the separate `preauth-lens-fetch` CLI (`preauth_fetch.py`). It keeps the core `preauth_lens.py` engine 100% offline while safely capturing a read-only same-origin static snapshot + `snapshot-meta.json`.
 
 **Built-in Guardrails:**
-- **Same-origin static assets only:** fetches `index.html` plus same-origin `<script src>`, `<link rel="stylesheet">`, and `<link rel="modulepreload">` assets. Cross-origin links and `/api/` / `/graphql` paths are skipped and logged in `snapshot-meta.json`.
-- **Fail-closed SSRF protection:** resolves DNS and blocks private, loopback, link-local (including cloud IMDS `169.254.169.254`), CGNAT (`100.64.0.0/10`), IPv6 loopback/mapped, and cross-origin redirects by default. Pass `--allow-private` only for authorized local/lab servers.
+- **Same-origin static assets (+ optional `--follow-chunks`):** fetches `index.html` plus same-origin `<script src>`, `<link rel="stylesheet">`, and `<link rel="modulepreload">` assets. Pass `--follow-chunks` to also traverse same-origin lazy-loaded Vite chunks discovered in `__vite__mapDeps` / JS chunk references. Cross-origin links and `/api/` / `/graphql` paths are always skipped and logged in `snapshot-meta.json`.
+- **Fail-closed SSRF + DNS IP Pinning:** validates every DNS-resolved IP with `not addr.is_global` (blocking private, loopback, link-local/IMDS `169.254.169.254`, CGNAT, NAT64/6to4, TEST-NET, multicast, and IPv4-mapped IPv6) and pins the TCP socket directly to the validated IP (preserving HTTP `Host` header, TLS SNI, and certificate validation) to eliminate DNS rebinding (TOCTOU). Cross-origin asset redirects are blocked before DNS lookup. Pass `--allow-private` only for authorized local/lab servers.
 - **Strict resource caps:** `--max-files 20`, `--max-bytes 10485760` (10 MB), `--timeout 10`, and custom `--user-agent`.
 
 ```bash
 # 1. Snapshot only (writes index.html, static assets, and snapshot-meta.json)
 preauth-lens-fetch https://staging.example.com --out ./snapshots/v1
 
-# 2. One-command fetch + preauth-lens scan + HTML/JSON report + CI gate
+# 2. One-command fetch + lazy Vite chunks + scan + HTML/JSON report + CI gate
 preauth-lens-fetch https://staging.example.com \
   --out ./snapshots/v1 \
+  --follow-chunks \
   --scan --json opsec.json --html opsec.html --fail-above 50
 
 # 3. Fetch a new release and run a noise-free semantic diff against a previous snapshot
 preauth-lens-fetch https://staging.example.com \
   --out ./snapshots/v2 \
+  --follow-chunks \
   --diff ./snapshots/v1 --html diff.html
 
 # 4. Local dev/lab server testing (explicit opt-in to loopback/private IPs)
-preauth-lens-fetch http://127.0.0.1:4173 --allow-private --out ./snapshots/local --scan
+preauth-lens-fetch http://127.0.0.1:4173 --allow-private --follow-chunks --out ./snapshots/local --scan
 ```
 
 ---
@@ -101,7 +103,7 @@ preauth-lens-fetch http://127.0.0.1:4173 --allow-private --out ./snapshots/local
 
 ```text
 ========================================================================
-preauth-lens v1.1.0 | SPA OPSEC Audit Report
+preauth-lens v1.3.0 | SPA OPSEC Audit Report
 ========================================================================
 Target      : tests\fixtures\v1_dist
 Scanned     : 4 file(s) (5.9 ms)
@@ -139,7 +141,7 @@ OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]
 
 ```text
 ========================================================================
-preauth-lens v1.1.0 | Semantic JS Diff Report
+preauth-lens v1.3.0 | Semantic JS Diff Report
 ========================================================================
 Old            : tests\fixtures\v1_dist
 New            : tests\fixtures\v2_dist

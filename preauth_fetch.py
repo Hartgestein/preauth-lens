@@ -5,34 +5,36 @@ preauth-lens-fetch: Companion same-origin static SPA asset fetcher for preauth-l
 Scope & Safety Model ("Path A"):
 - Keeps `preauth_lens.py` 100% offline with zero network imports.
 - Fetches ONLY the target `index.html` and its same-origin `<script src>`,
-  `<link rel="stylesheet">`, and `<link rel="modulepreload">` static assets.
+  `<link rel="stylesheet">`, and `<link rel="modulepreload">` static assets,
+  plus optional `--follow-chunks` lazy-loaded Vite chunks from `__vite__mapDeps`.
 - Never performs `/api/` calls, route fuzzing, or brute-force discovery.
-- Enforces DNS-resolved SSRF protection (blocks private/loopback/link-local/CGNAT IPs
-  across initial requests and all redirect hops unless `--allow-private` is explicitly passed).
+- Fail-closed SSRF protection (`not addr.is_global`) with DNS IP pinning
+  (eliminates DNS rebinding / TOCTOU across both HTTP and HTTPS/SNI connections).
 - Enforces strict `--max-files`, `--max-bytes`, and `--timeout` caps.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import datetime, timezone
 import hashlib
+import http.client
 from html.parser import HTMLParser
 import ipaddress
 import json
 from pathlib import Path
 import re
 import socket
+import ssl
 import sys
 import time
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
 
 import preauth_lens as pl
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 DEFAULT_MAX_FILES = 20
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -41,8 +43,10 @@ DEFAULT_USER_AGENT = f"preauth-lens-fetch/{VERSION} (static-spa-snapshot; read-o
 
 MAX_REDIRECTS = 5
 READ_CHUNK_SIZE = 65_536
+MAX_PINNED_IP_ATTEMPTS = 3
 
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+JS_CHUNK_EXTENSIONS = {".js", ".mjs", ".cjs"}
 
 RE_API_BLOCKED_PATH = re.compile(r"^/(?:api(?:/|$)|graphql(?:/|$))", re.IGNORECASE)
 RE_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
@@ -60,19 +64,62 @@ class LimitExceededError(FetchError):
     """Raised when a download exceeds configured byte limits."""
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Disable urllib auto-redirects so every hop is SSRF- and origin-validated."""
+def _connect_pinned_ip(pinned_ip: str, port: int, timeout: float) -> socket.socket:
+    """Open a TCP socket directly to a validated IP literal (zero getaddrinfo calls)."""
+    addr = ipaddress.ip_address(pinned_ip.split("%", 1)[0])
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((str(addr), port))
+        return sock
+    except Exception:
+        sock.close()
+        raise
 
-    def redirect_request(
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that dials a pre-validated pinned IP (zero second DNS lookup)."""
+
+    def __init__(
         self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
+        host: str,
+        port: int,
+        pinned_ip: str,
+        timeout: float,
     ) -> None:
-        return None
+        super().__init__(host=host, port=port, timeout=timeout)
+        self.pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_ip(self.pinned_ip, self.port, self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """
+    HTTPSConnection that dials a pre-validated pinned IP while preserving the original
+    hostname for the HTTP Host header, TLS SNI, and X.509 certificate verification.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ip: str,
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        ctx = context or ssl.create_default_context()
+        super().__init__(host=host, port=port, timeout=timeout, context=ctx)
+        self.pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_ip(self.pinned_ip, self.port, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
 
 
 class _StaticAssetHTMLParser(HTMLParser):
@@ -128,12 +175,18 @@ def _format_origin(origin: tuple[str, str, int]) -> str:
 
 
 def _is_non_public_ip(ip_str: str) -> bool:
-    """Return True for private, loopback, link-local, CGNAT, multicast, reserved, or unspecified IPs."""
+    """
+    Fail-closed non-public IP check using `not addr.is_global` plus explicit guards.
+    Blocks private, loopback, link-local/IMDS, CGNAT, NAT64, 6to4, TEST-NET,
+    multicast, reserved, unspecified, and IPv4-mapped IPv6 addresses.
+    """
     clean = ip_str.split("%", 1)[0]
     addr = ipaddress.ip_address(clean)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
 
+    if not addr.is_global:
+        return True
     if (
         addr.is_private
         or addr.is_loopback
@@ -150,8 +203,8 @@ def _is_non_public_ip(ip_str: str) -> bool:
 
 def validate_url_ssrf(url: str, allow_private: bool = False) -> list[str]:
     """
-    Validate URL scheme and DNS-resolved IPs against SSRF rules.
-    Returns sorted list of resolved IP strings.
+    Validate URL scheme and DNS-resolved IPs against fail-closed SSRF rules.
+    Returns ordered, deduplicated list of validated IP strings for connection pinning.
     """
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -169,11 +222,11 @@ def validate_url_ssrf(url: str, allow_private: bool = False) -> list[str]:
     except ValueError as exc:
         raise FetchError(f"Invalid port in URL '{url}': {exc}") from exc
 
-    resolved_ips: set[str] = set()
+    resolved_ips: list[str] = []
+    seen_ips: set[str] = set()
     try:
-        # Handle raw IP literals directly first, then fall back to DNS resolution
         addr = ipaddress.ip_address(host.split("%", 1)[0])
-        resolved_ips.add(str(addr))
+        resolved_ips.append(str(addr))
     except ValueError:
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -182,20 +235,66 @@ def validate_url_ssrf(url: str, allow_private: bool = False) -> list[str]:
         for info in infos:
             sockaddr = info[4]
             if sockaddr:
-                resolved_ips.add(str(sockaddr[0]))
+                ip_val = str(sockaddr[0])
+                if ip_val not in seen_ips:
+                    seen_ips.add(ip_val)
+                    resolved_ips.append(ip_val)
 
     if not resolved_ips:
         raise FetchError(f"No IP addresses resolved for host '{host}'.")
 
+    # Fail-closed: if ANY resolved IP is non-public, block the entire host
     if not allow_private:
-        for ip_str in sorted(resolved_ips):
+        for ip_str in resolved_ips:
             if _is_non_public_ip(ip_str):
                 raise SSRFBlockedError(
                     f"SSRF protection blocked non-public IP {ip_str} for host '{host}'. "
                     "Use --allow-private only for authorized local/lab targets."
                 )
 
-    return sorted(resolved_ips)
+    return resolved_ips
+
+
+def _open_pinned_request(
+    parsed: urllib.parse.SplitResult,
+    pinned_ips: list[str],
+    *,
+    timeout: float,
+    headers: dict[str, str],
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """Open an HTTP/HTTPS request directly to a pre-validated pinned IP (zero TOCTOU)."""
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = _effective_port(parsed)
+    req_target = parsed.path or "/"
+    if parsed.query:
+        req_target = f"{req_target}?{parsed.query}"
+
+    last_exc: Exception | None = None
+    for pinned_ip in pinned_ips[:MAX_PINNED_IP_ATTEMPTS]:
+        conn: http.client.HTTPConnection
+        if scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                host=host, port=port, pinned_ip=pinned_ip, timeout=timeout
+            )
+        else:
+            conn = _PinnedHTTPConnection(
+                host=host, port=port, pinned_ip=pinned_ip, timeout=timeout
+            )
+        try:
+            conn.request("GET", req_target, headers=headers)
+            resp = conn.getresponse()
+            return conn, resp
+        except (TimeoutError, socket.timeout) as exc:
+            conn.close()
+            last_exc = exc
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            conn.close()
+            last_exc = exc
+
+    if isinstance(last_exc, (TimeoutError, socket.timeout)):
+        raise FetchError(f"Request timed out after {timeout}s for {parsed.geturl()}") from last_exc
+    raise FetchError(f"Connection error fetching {parsed.geturl()}: {last_exc}") from last_exc
 
 
 def _download_single_url(
@@ -209,13 +308,10 @@ def _download_single_url(
     accept: str = "*/*",
 ) -> tuple[str, int, str, bytes]:
     """
-    Download one URL with per-hop SSRF + optional same-origin checks and strict byte limit.
+    Download one URL with per-hop same-origin + SSRF + IP-pinned connections
+    (no DNS rebinding TOCTOU, no HTTP_PROXY bypass, strict byte limit).
     Returns (final_url, status_code, content_type, body_bytes).
     """
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    )
     current_url = url
 
     for _hop in range(MAX_REDIRECTS + 1):
@@ -224,51 +320,42 @@ def _download_single_url(
             raise SSRFBlockedError(
                 f"Cross-origin redirect blocked for static asset: {current_url}"
             )
-        validate_url_ssrf(current_url, allow_private=allow_private)
 
-        req = urllib.request.Request(
-            current_url,
-            headers={
-                "User-Agent": user_agent,
-                "Accept": accept,
-                "Accept-Encoding": "identity",
-            },
-            method="GET",
+        pinned_ips = validate_url_ssrf(current_url, allow_private=allow_private)
+        parsed = urllib.parse.urlsplit(current_url)
+        headers = {
+            "User-Agent": user_agent,
+            "Accept": accept,
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+
+        conn, resp = _open_pinned_request(
+            parsed, pinned_ips, timeout=timeout, headers=headers
         )
-
         try:
-            resp = opener.open(req, timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308):
-                location = exc.headers.get("Location") if exc.headers else None
-                exc.close()
+            status = int(resp.status)
+            if status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
                 if not location:
                     raise FetchError(
-                        f"HTTP {exc.code} redirect without Location header at {current_url}"
-                    ) from exc
+                        f"HTTP {status} redirect without Location header at {current_url}"
+                    )
                 next_url = urllib.parse.urljoin(current_url, location.strip())
                 current_url = urllib.parse.urldefrag(next_url).url
                 continue
-            status_code = exc.code
-            reason = exc.reason
-            exc.close()
-            raise FetchError(f"HTTP {status_code} ({reason}) for {current_url}") from exc
-        except urllib.error.URLError as exc:
-            raise FetchError(f"Network error fetching {current_url}: {exc.reason}") from exc
-        except TimeoutError as exc:
-            raise FetchError(f"Request timed out after {timeout}s for {current_url}") from exc
-        except OSError as exc:
-            raise FetchError(f"Connection error fetching {current_url}: {exc}") from exc
 
-        with resp:
-            status = getattr(resp, "status", 200)
-            content_type = resp.headers.get("Content-Type", "")
-            content_length_hdr = resp.headers.get("Content-Length")
+            if status >= 400:
+                raise FetchError(f"HTTP {status} ({resp.reason}) for {current_url}")
+
+            content_type = resp.getheader("Content-Type", "") or ""
+            content_length_hdr = resp.getheader("Content-Length")
             if content_length_hdr and content_length_hdr.strip().isdigit():
                 declared_len = int(content_length_hdr.strip())
                 if declared_len > max_bytes:
                     raise LimitExceededError(
-                        f"Content-Length ({declared_len} B) exceeds remaining byte budget ({max_bytes} B) for {current_url}"
+                        f"Content-Length ({declared_len} B) exceeds remaining byte budget "
+                        f"({max_bytes} B) for {current_url}"
                     )
 
             chunks: list[bytes] = []
@@ -280,11 +367,14 @@ def _download_single_url(
                 received += len(chunk)
                 if received > max_bytes:
                     raise LimitExceededError(
-                        f"Downloaded bytes exceeded remaining byte budget ({max_bytes} B) for {current_url}"
+                        f"Downloaded bytes exceeded remaining byte budget ({max_bytes} B) "
+                        f"for {current_url}"
                     )
                 chunks.append(chunk)
 
-            return current_url, int(status), content_type, b"".join(chunks)
+            return current_url, status, content_type, b"".join(chunks)
+        finally:
+            conn.close()
 
     raise FetchError(f"Exceeded maximum redirects ({MAX_REDIRECTS}) starting at {url}")
 
@@ -340,6 +430,7 @@ def fetch_snapshot(
     out_dir: Path,
     *,
     allow_private: bool = False,
+    follow_chunks: bool = False,
     max_files: int = DEFAULT_MAX_FILES,
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT,
@@ -347,7 +438,7 @@ def fetch_snapshot(
 ) -> dict[str, Any]:
     """
     Download a read-only static snapshot of index.html + same-origin JS/CSS assets
-    into out_dir and write snapshot-meta.json.
+    (and optional lazy Vite chunks via --follow-chunks) into out_dir + snapshot-meta.json.
     """
     if max_files < 1:
         raise ValueError("--max-files must be >= 1")
@@ -359,7 +450,7 @@ def fetch_snapshot(
     started = time.perf_counter()
     clean_url = urllib.parse.urldefrag(url.strip()).url
 
-    # 1. Fetch index.html (with per-hop SSRF validation)
+    # 1. Fetch index.html (with per-hop SSRF + IP-pinned connections)
     final_url, index_status, index_ct, index_bytes = _download_single_url(
         clean_url,
         allow_private=allow_private,
@@ -393,17 +484,21 @@ def fetch_snapshot(
     used_paths: set[str] = {"index.html"}
     total_bytes = len(index_bytes)
 
-    # 2. Parse static asset references from index.html
+    # 2. Seed BFS queue with static asset references from index.html
     parser = _StaticAssetHTMLParser()
     parser.feed(index_bytes.decode("utf-8", errors="replace"))
 
-    seen_asset_urls: set[str] = set()
+    queue: deque[tuple[str, str, str]] = deque(
+        (raw_ref, tag_kind, final_url) for raw_ref, tag_kind in parser.assets
+    )
+    seen_asset_urls: set[str] = {final_url}
     warned_max_files = False
     warned_max_bytes = False
 
-    for raw_ref, tag_kind in parser.assets:
-        resolved = urllib.parse.urldefrag(urllib.parse.urljoin(final_url, raw_ref)).url
-        if not resolved or resolved in seen_asset_urls or resolved == final_url:
+    while queue:
+        raw_ref, tag_kind, base_url = queue.popleft()
+        resolved = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, raw_ref)).url
+        if not resolved or resolved in seen_asset_urls:
             continue
         seen_asset_urls.add(resolved)
 
@@ -483,6 +578,17 @@ def fetch_snapshot(
             }
         )
 
+        # 3. Optional lazy-loaded Vite chunk discovery (__vite__mapDeps + hashed asset refs)
+        if follow_chunks and rel_path.suffix.lower() in JS_CHUNK_EXTENSIONS:
+            js_text = body.decode("utf-8", errors="replace")
+            chunk_info = pl.extract_vite_chunks(js_text)
+            for dep in chunk_info["map_deps"]:
+                dep_ref = "/" + dep.lstrip("/")
+                queue.append((dep_ref, "vite_map_dep", origin_str + "/"))
+            for ref in chunk_info["asset_refs"]:
+                ref_path = "/" + ref.lstrip("/")
+                queue.append((ref_path, "vite_chunk_ref", origin_str + "/"))
+
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     meta: dict[str, Any] = {
         "tool": "preauth-lens-fetch",
@@ -495,6 +601,7 @@ def fetch_snapshot(
         "elapsed_ms": elapsed_ms,
         "user_agent": user_agent,
         "allow_private": allow_private,
+        "follow_chunks": follow_chunks,
         "limits": {
             "max_files": max_files,
             "max_bytes": max_bytes,
@@ -516,12 +623,13 @@ def fetch_snapshot(
 
 def format_fetch_terminal(meta: dict[str, Any]) -> str:
     """Format a concise terminal summary of the downloaded static snapshot."""
+    chunk_mode = " + lazy Vite chunks" if meta.get("follow_chunks") else ""
     lines = [
         "=" * 72,
         f"preauth-lens-fetch v{meta['version']} | Static SPA Snapshot Summary",
         "=" * 72,
         f"URL        : {meta['final_url']}",
-        f"Origin     : {meta['origin']} (same-origin static assets only)",
+        f"Origin     : {meta['origin']} (same-origin static assets{chunk_mode})",
         f"Output Dir : {meta['output_dir']}",
         f"Downloaded : {meta['total_files']} file(s), {meta['total_bytes']} B ({meta['elapsed_ms']} ms)",
         f"Metadata   : {Path(meta['output_dir']) / 'snapshot-meta.json'}",
@@ -535,7 +643,7 @@ def format_fetch_terminal(meta: dict[str, Any]) -> str:
     lines.append(f"[Downloaded Files ({len(meta['downloaded'])})]")
     for item in meta["downloaded"]:
         lines.append(
-            f"  + [{item['tag']:<13}] {item['local_path']} "
+            f"  + [{item['tag']:<14}] {item['local_path']} "
             f"({item['size_bytes']} B, HTTP {item['status']}, sha256:{item['sha256'][:12]})"
         )
     if meta["skipped"]:
@@ -559,7 +667,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="preauth-lens-fetch",
         description=(
             "Fetch a read-only same-origin static snapshot (index.html + JS/CSS assets) "
-            "with SSRF protection and optionally hand off directly to preauth-lens."
+            "with fail-closed SSRF IP pinning and optionally hand off directly to preauth-lens."
         ),
     )
     parser.add_argument(
@@ -576,6 +684,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-private",
         action="store_true",
         help="Allow private, loopback, and link-local IPs (for local dev/lab testing only)",
+    )
+    parser.add_argument(
+        "--follow-chunks",
+        action="store_true",
+        help="Also fetch same-origin lazy Vite chunks listed in __vite__mapDeps / JS chunk refs",
     )
     parser.add_argument(
         "--max-files",
@@ -668,6 +781,7 @@ def main(argv: list[str] | None = None) -> int:
             args.url,
             out_dir,
             allow_private=args.allow_private,
+            follow_chunks=args.follow_chunks,
             max_files=args.max_files,
             max_bytes=args.max_bytes,
             timeout=args.timeout,
