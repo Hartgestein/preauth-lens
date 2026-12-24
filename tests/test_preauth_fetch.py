@@ -453,6 +453,65 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                     scan_payload["findings"]["api_endpoints"],
                 )
 
+    def test_v131_follow_chunks_subpath_custom_assets_dir_and_full_cdn_url(self) -> None:
+        self.assertEqual(pf.VERSION, "1.3.1")
+        routes: dict[str, tuple[int, str, bytes]] = {
+            "/panel/": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script type="module" src="./static/index-A1B2C3D4.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/panel/static/index-A1B2C3D4.js": (
+                200,
+                "application/javascript; charset=utf-8",
+                (
+                    'const __vite__mapDeps=(i,d=["static/Admin-12345678.js"])=>i.map(x=>d[x]);'
+                    'const cdn="https://cdn.external.example/assets/lib-99887766.js";'
+                ).encode("utf-8"),
+            ),
+            "/panel/static/Admin-12345678.js": (
+                200,
+                "application/javascript; charset=utf-8",
+                b'import"./Deep-87654321.js";export const a=()=>fetch("/api/admin/panel");',
+            ),
+            "/panel/static/Deep-87654321.js": (
+                200,
+                "application/javascript; charset=utf-8",
+                b'export const b=1;',
+            ),
+        }
+
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "subpath_snap"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/panel/",
+                    out_dir,
+                    allow_private=True,
+                    follow_chunks=True,
+                )
+                self.assertEqual(meta["total_files"], 4)
+                self.assertTrue((out_dir / "panel" / "static" / "index-A1B2C3D4.js").exists())
+                self.assertTrue((out_dir / "panel" / "static" / "Admin-12345678.js").exists())
+                self.assertTrue((out_dir / "panel" / "static" / "Deep-87654321.js").exists())
+
+                # Full CDN URL must be cleanly skipped as cross_origin without hitting /https://...
+                reasons = {item["url"]: item["reason"] for item in meta["skipped"]}
+                self.assertEqual(
+                    reasons["https://cdn.external.example/assets/lib-99887766.js"],
+                    "cross_origin",
+                )
+                for req_path, _ua in srv.requests_seen:
+                    self.assertTrue(
+                        req_path.startswith("/panel/"),
+                        f"Unexpected request outside /panel/: {req_path}",
+                    )
+                    self.assertNotIn("https://", req_path)
+
 
 if __name__ == "__main__":
     unittest.main()

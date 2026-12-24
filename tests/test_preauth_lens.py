@@ -522,8 +522,8 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.3.0")
-        self.assertEqual(pl.VERSION, "1.3.0")
+        self.assertEqual(meta["project"]["version"], "1.3.1")
+        self.assertEqual(pl.VERSION, "1.3.1")
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
@@ -933,6 +933,45 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
 
         for noise in ("/admin/users", "/docs/getting-started", "/docs/hooks", "/2000/svg"):
             self.assertNotIn(noise, apis)
+
+    def test_v131_rbac_map_entry_ignores_non_permission_ui_arrays(self) -> None:
+        js = (
+            'const toolbar={editor:["bold","italic"],owner:[],staff:["Alice","Bob"],root:[]};'
+        )
+        rbac = pl.extract_rbac(js)
+        self.assertEqual(rbac["roles"], [])
+        self.assertEqual(rbac["privileged_roles"], [])
+        self.assertEqual(rbac["permission_matrix"], {})
+
+    def test_v131_single_line_minified_quote_parity_trap_does_not_leak(self) -> None:
+        long_prefix = "x" * 160
+        js = (
+            f'const a="{long_prefix}";var x=config.internal;var y="abc";'
+            'const b="it\'s a label",c=cache.local,d="end";'
+            'const ok="it\'s host cache-01.internal here";'
+        )
+        net = pl.extract_infra_leaks(js)["internal_net"]
+        self.assertIn("cache-01.internal", net)
+        self.assertNotIn("config.internal", net)
+        self.assertNotIn("cache.local", net)
+
+    def test_v131_distinct_pem_keys_in_multiple_files_not_deduplicated(self) -> None:
+        pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "a.js").write_text(
+                f'const k1="{pem_hdr}\\nMIIEKEYONE1111111111111111";\n', encoding="utf-8"
+            )
+            (tmp_dir / "b.js").write_text(
+                f'const k2="{pem_hdr}\\nMIIEKEYTWO2222222222222222";\n', encoding="utf-8"
+            )
+            res = pl.scan_target(tmp_dir)
+            pem_secrets = [
+                s for s in res["findings"]["secrets"] if s["kind"] == "pem_private_key"
+            ]
+            self.assertEqual(len(pem_secrets), 2)
+            self.assertEqual({s["file"] for s in pem_secrets}, {"a.js", "b.js"})
+            self.assertEqual(len({s["fingerprint"] for s in pem_secrets}), 2)
 
 
 if __name__ == "__main__":

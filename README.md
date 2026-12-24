@@ -103,7 +103,7 @@ preauth-lens-fetch http://127.0.0.1:4173 --allow-private --follow-chunks --out .
 
 ```text
 ========================================================================
-preauth-lens v1.3.0 | SPA OPSEC Audit Report
+preauth-lens v1.3.1 | SPA OPSEC Audit Report
 ========================================================================
 Target      : tests\fixtures\v1_dist
 Scanned     : 4 file(s) (5.9 ms)
@@ -141,7 +141,7 @@ OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]
 
 ```text
 ========================================================================
-preauth-lens v1.3.0 | Semantic JS Diff Report
+preauth-lens v1.3.1 | Semantic JS Diff Report
 ========================================================================
 Old            : tests\fixtures\v1_dist
 New            : tests\fixtures\v2_dist
@@ -176,7 +176,7 @@ Semantic Diff  : 3 change(s) (minified variable mangling filtered)
 | Privileged roles & RBAC matrix | 20 | Basic roles: +8, privileged roles: +14, privileged + matrix/3+ roles: +20 |
 | Feature flags & internal/stub routes | 15 | Feature flags: +8, internal/privileged routes: +7 |
 | Internal infra / CLI / DB leaks | 15 | 1 subtype: +8, 2 subtypes: +12, 3+ subtypes or 4+ hits: +15 |
-| Source maps (`.map`) or high-entropy secrets | 25 | Source map: +12, secret candidate (`H >= 3.5`): +18 (capped at 25) |
+| Source maps (`.map`) or high-entropy secrets | 25 | Source map: +12, provider secret pattern or high-entropy key (`H >= 4.0`): +18 (capped at 25) |
 
 - **Bands:** `0-24 Low` | `25-49 Medium` | `50-74 High` | `75-100 Critical (Pre-Auth OPSEC)`
 

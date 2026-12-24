@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 SCANNABLE_EXTENSIONS = {
     ".js",
@@ -411,7 +411,7 @@ RE_GITHUB_TOKEN = re.compile(
 RE_SLACK_TOKEN = re.compile(r"\b(?P<val>xox[baprs]-[0-9A-Za-z-]{10,})\b")
 RE_STRIPE_KEY = re.compile(r"\b(?P<val>(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,})\b")
 RE_PEM_PRIVATE_KEY = re.compile(
-    r"(?P<val>-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----)"
+    r"(?P<val>-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----(?:\\n|\r?\n)?[A-Za-z0-9+/=]{0,48})"
 )
 
 PLACEHOLDER_SUBSTRINGS = (
@@ -726,21 +726,24 @@ def extract_api_surface(text: str) -> dict[str, Any]:
     return serialized
 
 
-def extract_vite_chunks(text: str) -> dict[str, list[str]]:
-    """Extractor 2: __vite__mapDeps chunks and referenced hashed asset bundles."""
+def extract_vite_chunk_refs_raw(text: str) -> dict[str, list[str]]:
+    """
+    Extract raw (un-rewritten) __vite__mapDeps entries and hashed JS/CSS references,
+    preserving leading './', '../', custom assetsDir, and full URLs for accurate urljoin resolution.
+    """
     map_deps: set[str] = set()
-    asset_refs: set[str] = set()
+    raw_refs: set[str] = set()
 
     for m in RE_VITE_MAP_DEPS.finditer(text):
         body = m.group(1)
         for val in _iter_simple_quoted(body):
-            cleaned = val.strip().lstrip("./")
+            cleaned = val.strip()
             if cleaned:
                 map_deps.add(cleaned)
 
     for m in RE_ASSET_EXT_QUOTE.finditer(text):
         quote_ch = text[m.end()]
-        start_search = max(0, m.start() - 140)
+        start_search = max(0, m.start() - 160)
         q_idx = text.rfind(quote_ch, start_search, m.start())
         if q_idx == -1:
             continue
@@ -750,13 +753,27 @@ def extract_vite_chunks(text: str) -> dict[str, list[str]]:
         fname = val.rsplit("/", 1)[-1]
         if not parse_vite_asset_name(fname):
             continue
+        raw_refs.add(val)
+
+    return {
+        "map_deps": sorted(map_deps),
+        "raw_refs": sorted(raw_refs),
+    }
+
+
+def extract_vite_chunks(text: str) -> dict[str, list[str]]:
+    """Extractor 2: __vite__mapDeps chunks and referenced hashed asset bundles."""
+    raw = extract_vite_chunk_refs_raw(text)
+    map_deps = sorted({v.lstrip("./") for v in raw["map_deps"] if v.lstrip("./")})
+    asset_refs: set[str] = set()
+    for val in raw["raw_refs"]:
         normalized = val.lstrip("/")
         if normalized.startswith("./"):
             normalized = "assets/" + normalized[2:]
         asset_refs.add(normalized)
 
     return {
-        "map_deps": sorted(map_deps),
+        "map_deps": map_deps,
         "asset_refs": sorted(asset_refs),
     }
 
@@ -855,12 +872,14 @@ def extract_rbac(text: str) -> dict[str, Any]:
     )
 
     # 1. Explicit role -> permissions matrix: { superadmin: ["*", "users:write"] }
+    #    Require actual permission tokens so UI maps like { editor: ["bold"], owner: [], root: [] }
+    #    cannot bypass 2-tier RBAC protection.
     for m in re_map_entry.finditer(text):
         role = m.group("role").lower()
         perms_raw = m.group("perms")
         perms = {p.group(1) for p in RE_PERMISSION_STR.finditer(perms_raw)}
-        roles.add(role)
         if perms:
+            roles.add(role)
             permission_matrix.setdefault(role, set()).update(perms)
 
     # 2. Fast role-literal anchored structural checks with 2-tier confidence
@@ -1047,6 +1066,56 @@ def extract_feature_flags(text: str) -> list[str]:
     return sorted(flags)
 
 
+def _is_inside_quoted_literal(text: str, start: int, end: int, radius: int = 120) -> bool:
+    """
+    Verify [start, end) sits inside an actual opening/closing JS string literal
+    without relying on fragile quote-parity counting across single-line minified bundles.
+    """
+    text_len = len(text)
+    left_limit = max(0, start - radius)
+    open_quote = ""
+
+    p = start - 1
+    while p >= left_limit:
+        ch = text[p]
+        if ch in ("\n", "\r", "{", "}"):
+            return False
+        if ch in ('"', "'", "`"):
+            # Skip escaped quotes
+            if p > 0 and text[p - 1] == "\\":
+                p -= 1
+                continue
+            # Skip English apostrophes inside double-quoted/backtick strings (e.g. "it's")
+            if ch == "'" and p > 0 and text[p - 1].isalnum():
+                p -= 1
+                continue
+            # If immediately followed by a JS code delimiter, this quote CLOSED a previous string
+            next_ch = text[p + 1] if p + 1 < text_len else ""
+            if next_ch in (";", ",", ")", "]", "}"):
+                return False
+            # Verify opening quote sits after a plausible JS expression/delimiter character
+            prev_ch = text[p - 1] if p > 0 else ""
+            if prev_ch and prev_ch.isalnum():
+                return False
+            open_quote = ch
+            break
+        p -= 1
+
+    if not open_quote:
+        return False
+
+    right_limit = min(text_len, end + radius)
+    q = end
+    while q < right_limit:
+        ch = text[q]
+        if ch in ("\n", "\r") and open_quote != "`":
+            return False
+        if ch == open_quote and (q == 0 or text[q - 1] != "\\"):
+            return True
+        q += 1
+    return False
+
+
 def extract_infra_leaks(text: str) -> dict[str, list[str]]:
     """Extractor 6: Internal SQL/DB commands, CLI/ops commands, and RFC1918/internal hosts."""
     sql_db: set[str] = set()
@@ -1126,12 +1195,7 @@ def extract_infra_leaks(text: str) -> dict[str, list[str]]:
                 if after_ch in ('"', "'", "`", "/", "?", "#", " ", "\t", ",", ";", ""):
                     internal_net.add(text[idx:end_pos])
             elif char_before in ("@", " ", "\t", "/", "=", ","):
-                line_left = text[max(0, idx - 120) : idx].rsplit("\n", 1)[-1]
-                line_right = text[end_pos : min(text_len, end_pos + 120)].split("\n", 1)[0]
-                if any(
-                    (line_left.count(q) % 2 == 1 and q in line_right)
-                    for q in ('"', "'", "`")
-                ):
+                if _is_inside_quoted_literal(text, idx, end_pos):
                     internal_net.add(text[idx:end_pos])
 
     if "localhost:" in lower_text or "127.0.0.1:" in text:

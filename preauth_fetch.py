@@ -34,7 +34,7 @@ import urllib.parse
 
 import preauth_lens as pl
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 DEFAULT_MAX_FILES = 20
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -579,15 +579,18 @@ def fetch_snapshot(
         )
 
         # 3. Optional lazy-loaded Vite chunk discovery (__vite__mapDeps + hashed asset refs)
+        #    Preserves sub-path base URLs (e.g. /panel/), custom build.assetsDir (e.g. static/),
+        #    and full external URLs (routed cleanly to cross_origin skip without bogus 404s).
         if follow_chunks and rel_path.suffix.lower() in JS_CHUNK_EXTENSIONS:
             js_text = body.decode("utf-8", errors="replace")
-            chunk_info = pl.extract_vite_chunks(js_text)
+            chunk_info = pl.extract_vite_chunk_refs_raw(js_text)
             for dep in chunk_info["map_deps"]:
-                dep_ref = "/" + dep.lstrip("/")
-                queue.append((dep_ref, "vite_map_dep", origin_str + "/"))
-            for ref in chunk_info["asset_refs"]:
-                ref_path = "/" + ref.lstrip("/")
-                queue.append((ref_path, "vite_chunk_ref", origin_str + "/"))
+                queue.append((dep, "vite_map_dep", final_url))
+            for ref in chunk_info["raw_refs"]:
+                if ref.startswith(("http://", "https://", "//", "/", "./", "../")):
+                    queue.append((ref, "vite_chunk_ref", asset_final_url))
+                else:
+                    queue.append((ref, "vite_chunk_ref", final_url))
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     meta: dict[str, Any] = {
