@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "preauth-lens"
-version = "1.3.1"
+version = "1.4.0"
 description = "Offline SPA OPSEC auditor and noise-free semantic JS diff CLI."
 readme = "README.md"
 license = { file = "LICENSE" }

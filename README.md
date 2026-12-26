@@ -13,17 +13,18 @@ Modern React/Vite Single Page Applications (SPAs) often ship the entire applicat
 ## Key Capabilities
 
 - **`scan` (Single Bundle or `dist/` Audit):**
-  - Extracts explicit `/api/*`, `/v1/*`, `/graphql` endpoints, HTTP-context full backend URLs (`fetch("https://...")`), and relative REST paths (including `client.get("users/list")`) while filtering static assets, MIME types, and navigation links across `'...'`, `"..."`, and backtick `` `...` `` literals.
+  - Extracts explicit `/api/*`, `/v1/*`, `/graphql` endpoints, HTTP-context full backend URLs (`fetch("https://...")`), single-segment HTTP client calls (`api.get("/users")`, ``fetch(`${API}/health`)``), simple string concatenations (`fetch("/api/" + "v1/secret")`), and relative REST paths while filtering static/source files (`.ts`/`.tsx`/`.jsx`), MIME types, and custom-router navigation paths (`/modul/*`, `/uygulamalar/*`).
   - Catalogs Vite chunk manifests (`__vite__mapDeps`), hashed asset bundles (including Vite 5+ 8-char `base64url` hashes with `-`/`_`, e.g. `Alerts-Cc3G-jA-.js`), and SHA-256 content hashes.
-  - Detects frontend SPA routes (highlighting internal/privileged paths such as `/admin/*`, `/modules/*`, `/internal/*`), 2-tier minify-independent RBAC role & resource/permission maps (English & Turkish patterns, suppressing generic UI-word false positives like `mode === "editor"`), feature flags (including minified `new Set([...])` and boolean flag maps), quote/URL-validated internal infra/CLI/DB leaks, `sourceMappingURL`/`.map` files, and secrets (AWS, GCP/Firebase, GitHub, Slack, Stripe, PEM private keys, JWT, Sentry DSN, and placeholder-filtered `H >= 4.0` keys).
-  - Produces a weighted **0-100 OPSEC Risk Score**, actionable Blue Team remediation steps, and explicit `WARNING` banners if a target contains 0 supported build files.
+  - Detects frontend SPA routes (including custom-router `/modul/*` and `/uygulamalar/*` paths), 2-tier minify-independent RBAC role & dynamic enterprise permission matrices (`{ billing_manager: ["invoices:write"] }`), domain-filtered feature flags (ignoring UI props like MUI/TanStack `enableSorting`), quote/template-validated internal infra/CLI/DB leaks (filtering version numbers like `10.2.3.4`), `sourceMappingURL`/`.map` files, and secrets (critical provider secrets enforce a `>= 75 [Critical]` floor, while public client keys like Stripe `pk_live_`, Firebase `AIza...`, and Supabase `anon` are reported separately as `info`).
+  - Records file-level provenance (`sources`) across every finding category, supports repeatable `--exclude <glob>` filtering, and produces a weighted **0-100 OPSEC Risk Score** with Blue Team remediation steps.
 - **`diff` (Noise-Free Semantic JS Diff):**
   - Ignores esbuild/Rollup minified identifier mangling (`e,t,n` -> `a,b,c`) and Vite chunk hash rotation (`index-A1B2C3D4.js` -> `index-E5F6G7H8.js`, `Alerts-Cc3G-jA-.js` -> `Alerts-Xy9Z_kB-.js`).
   - Reports only meaningful `added` / `removed` / `changed` sets across APIs, routes, roles, feature flags, infra leaks, source maps, and secrets.
   - Generates an automatic one-line **deploy summary** from chunk hash changes (e.g., `CSS unchanged, JS-only update + 1 new chunk added`).
 - **CI/CD & Reporting:**
   - `--json <file_or_->` for machine-readable pipeline output (`-` writes to stdout).
-  - `--html <report.html>` for a single-file, zero-CDN, CSP-hardened, XSS-safe interactive report (live search, category filters, dark/light toggle) supporting both `scan` and `diff`.
+  - `--html <report.html>` for a single-file, zero-CDN, CSP-hardened, XSS-safe interactive report (live search, category filters, collapsible `<details>` for unchanged/mapDeps noise, dark/light toggle) supporting both `scan` and `diff`.
+  - `--exclude <glob>` (repeatable) to filter vendor or baseline bundles (`--exclude "*vendor*" --exclude "*react-dom*"`).
   - `--fail-above <0-100>` exits with code `2` when the OPSEC risk score exceeds your threshold (`0` otherwise).
 
 ---
@@ -71,9 +72,9 @@ preauth-lens diff ./tests/fixtures/v1_dist ./tests/fixtures/v2_dist \
 For authorized remote or local staging audits where you do not have direct access to `dist/`, use the separate `preauth-lens-fetch` CLI (`preauth_fetch.py`). It keeps the core `preauth_lens.py` engine 100% offline while safely capturing a read-only same-origin static snapshot + `snapshot-meta.json`.
 
 **Built-in Guardrails:**
-- **Same-origin static assets (+ optional `--follow-chunks`):** fetches `index.html` plus same-origin `<script src>`, `<link rel="stylesheet">`, and `<link rel="modulepreload">` assets. Pass `--follow-chunks` to also traverse same-origin lazy-loaded Vite chunks discovered in `__vite__mapDeps` / JS chunk references. Cross-origin links and `/api/` / `/graphql` paths are always skipped and logged in `snapshot-meta.json`.
-- **Fail-closed SSRF + DNS IP Pinning:** validates every DNS-resolved IP with `not addr.is_global` (blocking private, loopback, link-local/IMDS `169.254.169.254`, CGNAT, NAT64/6to4, TEST-NET, multicast, and IPv4-mapped IPv6) and pins the TCP socket directly to the validated IP (preserving HTTP `Host` header, TLS SNI, and certificate validation) to eliminate DNS rebinding (TOCTOU). Cross-origin asset redirects are blocked before DNS lookup. Pass `--allow-private` only for authorized local/lab servers.
-- **Strict resource caps:** `--max-files 20`, `--max-bytes 10485760` (10 MB), `--timeout 10`, and custom `--user-agent`.
+- **Same-origin (+ optional `--allow-origin` CDN) static assets & `--follow-chunks`:** fetches `index.html` plus `<script src>`, `<link rel="stylesheet">`, `<link rel="modulepreload">`, and `<link rel="preload" as="script|style">` assets (honoring `<base href>`). Pass `--allow-origin https://cdn.example.com` (repeatable) for CDN-hosted SPA bundles under the exact same SSRF/IP-pinning and byte caps. Pass `--follow-chunks` to traverse lazy-loaded Vite chunks even from slashless sub-paths (`/panel`) or deep SPA routes (`/app/dashboard/overview`). Unlisted cross-origin links and `/api/` / `/graphql` paths are skipped and logged in `snapshot-meta.json`.
+- **Fail-closed SSRF + DNS IP Pinning + Zip-Bomb-Safe Gzip:** validates every DNS-resolved IP with `not addr.is_global`, pins TCP sockets directly to validated IPs (preserving `Host`, TLS SNI, and X.509 verification), transparently handles `Content-Encoding: gzip` with a hard `max_bytes` decompressed cap, and sanitizes Windows reserved device names (`CON`, `NUL`, `COM1`, etc.). Pass `--allow-private` only for authorized local/lab servers.
+- **Strict resource caps:** `--max-files 20` (defaults to `60` when `--follow-chunks` is enabled), `--max-bytes 10485760` (10 MB), `--timeout 10`, and custom `--user-agent`.
 
 ```bash
 # 1. Snapshot only (writes index.html, static assets, and snapshot-meta.json)
@@ -103,7 +104,7 @@ preauth-lens-fetch http://127.0.0.1:4173 --allow-private --follow-chunks --out .
 
 ```text
 ========================================================================
-preauth-lens v1.3.1 | SPA OPSEC Audit Report
+preauth-lens v1.4.0 | SPA OPSEC Audit Report
 ========================================================================
 Target      : tests\fixtures\v1_dist
 Scanned     : 4 file(s) (5.9 ms)
@@ -141,7 +142,7 @@ OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]
 
 ```text
 ========================================================================
-preauth-lens v1.3.1 | Semantic JS Diff Report
+preauth-lens v1.4.0 | Semantic JS Diff Report
 ========================================================================
 Old            : tests\fixtures\v1_dist
 New            : tests\fixtures\v2_dist
@@ -176,7 +177,7 @@ Semantic Diff  : 3 change(s) (minified variable mangling filtered)
 | Privileged roles & RBAC matrix | 20 | Basic roles: +8, privileged roles: +14, privileged + matrix/3+ roles: +20 |
 | Feature flags & internal/stub routes | 15 | Feature flags: +8, internal/privileged routes: +7 |
 | Internal infra / CLI / DB leaks | 15 | 1 subtype: +8, 2 subtypes: +12, 3+ subtypes or 4+ hits: +15 |
-| Source maps (`.map`) or high-entropy secrets | 25 | Source map: +12, provider secret pattern or high-entropy key (`H >= 4.0`): +18 (capped at 25) |
+| Source maps (`.map`) or high-entropy secrets | 25 | Source map: +12, actionable secret (`H >= 4.0` or provider token): +18 (capped at 25); critical provider secrets (`AKIA`, `ghp_`, `xox*`, `sk_live_`, PEM private key) enforce a `>= 75 [Critical]` total floor; public client keys (`pk_live_`, Firebase `AIza`, Supabase `anon`) score `0 [info]` |
 
 - **Bands:** `0-24 Low` | `25-49 Medium` | `50-74 High` | `75-100 Critical (Pre-Auth OPSEC)`
 

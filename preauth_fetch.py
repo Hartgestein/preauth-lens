@@ -31,12 +31,14 @@ import sys
 import time
 from typing import Any
 import urllib.parse
+import zlib
 
 import preauth_lens as pl
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 DEFAULT_MAX_FILES = 20
+DEFAULT_MAX_FILES_CHUNKS = 60
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_USER_AGENT = f"preauth-lens-fetch/{VERSION} (static-spa-snapshot; read-only)"
@@ -47,6 +49,14 @@ MAX_PINNED_IP_ATTEMPTS = 3
 
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 JS_CHUNK_EXTENSIONS = {".js", ".mjs", ".cjs"}
+WINDOWS_RESERVED_NAMES = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
 
 RE_API_BLOCKED_PATH = re.compile(r"^/(?:api(?:/|$)|graphql(?:/|$))", re.IGNORECASE)
 RE_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
@@ -123,17 +133,22 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _StaticAssetHTMLParser(HTMLParser):
-    """Extract static JS/CSS asset URLs from index.html."""
+    """Extract <base href> and static JS/CSS asset URLs from index.html."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.base_href: str | None = None
         self.assets: list[tuple[str, str]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
 
-        if tag_l == "script":
+        if tag_l == "base":
+            href = attr_map.get("href", "")
+            if href and self.base_href is None:
+                self.base_href = href
+        elif tag_l == "script":
             src = attr_map.get("src", "")
             if src:
                 self.assets.append((src, "script"))
@@ -146,6 +161,12 @@ class _StaticAssetHTMLParser(HTMLParser):
                 self.assets.append((href, "stylesheet"))
             elif "modulepreload" in rel_tokens:
                 self.assets.append((href, "modulepreload"))
+            elif "preload" in rel_tokens:
+                as_val = attr_map.get("as", "").lower()
+                if as_val == "script":
+                    self.assets.append((href, "preload_script"))
+                elif as_val == "style":
+                    self.assets.append((href, "preload_style"))
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -172,6 +193,26 @@ def _format_origin(origin: tuple[str, str, int]) -> str:
     if port == default_port:
         return f"{scheme}://{host_disp}"
     return f"{scheme}://{host_disp}:{port}"
+
+
+def _parse_origin_arg(raw_origin: str) -> tuple[str, str, int]:
+    """Validate and normalize a CLI --allow-origin value (e.g. https://cdn.example.com)."""
+    cleaned = raw_origin.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Invalid --allow-origin '{raw_origin}': must start with http:// or https://"
+        )
+    if not parsed.hostname:
+        raise ValueError(
+            f"Invalid --allow-origin '{raw_origin}': missing hostname"
+        )
+    try:
+        port = _effective_port(parsed)
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in --allow-origin '{raw_origin}': {exc}") from exc
+    return (scheme, parsed.hostname.lower(), port)
 
 
 def _is_non_public_ip(ip_str: str) -> bool:
@@ -297,6 +338,94 @@ def _open_pinned_request(
     raise FetchError(f"Connection error fetching {parsed.geturl()}: {last_exc}") from last_exc
 
 
+def _read_bounded_body(
+    resp: http.client.HTTPResponse,
+    *,
+    max_bytes: int,
+    url: str,
+) -> bytes:
+    """
+    Read an HTTP response body under a strict max_bytes budget.
+    If the server ignores `Accept-Encoding: identity` and returns gzip, stream-decompress
+    with a hard max_bytes output cap to prevent zip-bomb memory/disk exhaustion.
+    """
+    encoding_hdr = (resp.getheader("Content-Encoding") or "").strip().lower()
+    encodings = [e.strip() for e in encoding_hdr.split(",") if e.strip()]
+    is_gzip = len(encodings) == 1 and encodings[0] in ("gzip", "x-gzip")
+    if encodings and not is_gzip and encodings != ["identity"]:
+        raise FetchError(
+            f"Unsupported Content-Encoding '{encoding_hdr}' for {url}"
+        )
+
+    content_length_hdr = resp.getheader("Content-Length")
+    if content_length_hdr and content_length_hdr.strip().isdigit():
+        declared_len = int(content_length_hdr.strip())
+        if declared_len > max_bytes:
+            raise LimitExceededError(
+                f"Content-Length ({declared_len} B) exceeds remaining byte budget "
+                f"({max_bytes} B) for {url}"
+            )
+
+    if not is_gzip:
+        chunks: list[bytes] = []
+        received = 0
+        while True:
+            chunk = resp.read(READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > max_bytes:
+                raise LimitExceededError(
+                    f"Downloaded bytes exceeded remaining byte budget ({max_bytes} B) "
+                    f"for {url}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    # Zip-bomb-safe streaming gzip decompression capped strictly at max_bytes
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out_chunks: list[bytes] = []
+    compressed_received = 0
+    decompressed_total = 0
+    try:
+        while True:
+            chunk = resp.read(READ_CHUNK_SIZE)
+            if not chunk:
+                break
+            compressed_received += len(chunk)
+            if compressed_received > max_bytes:
+                raise LimitExceededError(
+                    f"Compressed gzip response exceeded remaining byte budget ({max_bytes} B) "
+                    f"for {url}"
+                )
+            remaining = max_bytes - decompressed_total
+            # Request at most remaining + 1 bytes so zip bombs trip immediately without OOM
+            piece = decomp.decompress(chunk, remaining + 1)
+            decompressed_total += len(piece)
+            if decompressed_total > max_bytes or decomp.unconsumed_tail:
+                raise LimitExceededError(
+                    f"Decompressed gzip response exceeded remaining byte budget ({max_bytes} B) "
+                    f"for {url}"
+                )
+            if piece:
+                out_chunks.append(piece)
+
+        remaining = max_bytes - decompressed_total
+        tail = decomp.flush(remaining + 1)
+        decompressed_total += len(tail)
+        if decompressed_total > max_bytes or decomp.unconsumed_tail:
+            raise LimitExceededError(
+                f"Decompressed gzip response exceeded remaining byte budget ({max_bytes} B) "
+                f"for {url}"
+            )
+        if tail:
+            out_chunks.append(tail)
+    except zlib.error as exc:
+        raise FetchError(f"Invalid gzip response body for {url}: {exc}") from exc
+
+    return b"".join(out_chunks)
+
+
 def _download_single_url(
     url: str,
     *,
@@ -305,18 +434,22 @@ def _download_single_url(
     timeout: float,
     user_agent: str,
     expected_origin: tuple[str, str, int] | None = None,
+    allowed_origins: set[tuple[str, str, int]] | None = None,
     accept: str = "*/*",
 ) -> tuple[str, int, str, bytes]:
     """
-    Download one URL with per-hop same-origin + SSRF + IP-pinned connections
-    (no DNS rebinding TOCTOU, no HTTP_PROXY bypass, strict byte limit).
+    Download one URL with per-hop origin allowlist + SSRF + IP-pinned connections
+    (no DNS rebinding TOCTOU, no HTTP_PROXY bypass, strict byte & gzip zip-bomb limit).
     Returns (final_url, status_code, content_type, body_bytes).
     """
     current_url = url
+    effective_allowed: set[tuple[str, str, int]] | None = allowed_origins
+    if effective_allowed is None and expected_origin is not None:
+        effective_allowed = {expected_origin}
 
     for _hop in range(MAX_REDIRECTS + 1):
-        # Enforce same-origin BEFORE DNS resolution to prevent DNS leaks on cross-origin redirects
-        if expected_origin is not None and _origin_of(current_url) != expected_origin:
+        # Enforce allowed origin BEFORE DNS resolution to prevent DNS leaks on disallowed redirects
+        if effective_allowed is not None and _origin_of(current_url) not in effective_allowed:
             raise SSRFBlockedError(
                 f"Cross-origin redirect blocked for static asset: {current_url}"
             )
@@ -349,34 +482,20 @@ def _download_single_url(
                 raise FetchError(f"HTTP {status} ({resp.reason}) for {current_url}")
 
             content_type = resp.getheader("Content-Type", "") or ""
-            content_length_hdr = resp.getheader("Content-Length")
-            if content_length_hdr and content_length_hdr.strip().isdigit():
-                declared_len = int(content_length_hdr.strip())
-                if declared_len > max_bytes:
-                    raise LimitExceededError(
-                        f"Content-Length ({declared_len} B) exceeds remaining byte budget "
-                        f"({max_bytes} B) for {current_url}"
-                    )
-
-            chunks: list[bytes] = []
-            received = 0
-            while True:
-                chunk = resp.read(READ_CHUNK_SIZE)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if received > max_bytes:
-                    raise LimitExceededError(
-                        f"Downloaded bytes exceeded remaining byte budget ({max_bytes} B) "
-                        f"for {current_url}"
-                    )
-                chunks.append(chunk)
-
-            return current_url, status, content_type, b"".join(chunks)
+            body = _read_bounded_body(resp, max_bytes=max_bytes, url=current_url)
+            return current_url, status, content_type, body
         finally:
             conn.close()
 
     raise FetchError(f"Exceeded maximum redirects ({MAX_REDIRECTS}) starting at {url}")
+
+
+def _sanitize_windows_reserved_segment(seg: str) -> str:
+    """Prefix Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)."""
+    stem = seg.split(".", 1)[0].lower()
+    if stem in WINDOWS_RESERVED_NAMES:
+        return f"_{seg}"
+    return seg
 
 
 def _safe_local_relpath(
@@ -384,8 +503,10 @@ def _safe_local_relpath(
     tag_kind: str,
     out_dir: Path,
     used_paths: set[str],
+    *,
+    origin_subdir: str | None = None,
 ) -> Path:
-    """Map an asset URL path safely to a relative path inside out_dir (no path traversal)."""
+    """Map an asset URL path safely to a relative path inside out_dir (no traversal or reserved names)."""
     parsed = urllib.parse.urlsplit(asset_url)
     decoded = urllib.parse.unquote(parsed.path)
     raw_segments = [seg for seg in decoded.split("/") if seg]
@@ -397,15 +518,21 @@ def _safe_local_relpath(
         cleaned = RE_UNSAFE_FILENAME_CHARS.sub("_", seg).replace("\\", "_")
         cleaned = cleaned.strip(". ")
         if cleaned:
-            safe_segments.append(cleaned)
+            safe_segments.append(_sanitize_windows_reserved_segment(cleaned))
 
-    default_ext = ".css" if tag_kind == "stylesheet" else ".js"
+    default_ext = ".css" if tag_kind in ("stylesheet", "preload_style") else ".js"
     if not safe_segments:
         url_hash = _sha256_bytes(asset_url.encode("utf-8"))[:10]
         safe_segments = ["assets", f"asset-{url_hash}{default_ext}"]
-    elif safe_segments == ["index.html"]:
+    elif safe_segments == ["index.html"] and not origin_subdir:
         url_hash = _sha256_bytes(asset_url.encode("utf-8"))[:10]
         safe_segments = ["assets", f"index-{url_hash}{default_ext}"]
+
+    if origin_subdir:
+        safe_origin_dir = _sanitize_windows_reserved_segment(
+            RE_UNSAFE_FILENAME_CHARS.sub("_", origin_subdir).strip(". ") or "cdn"
+        )
+        safe_segments = ["cdn", safe_origin_dir, *safe_segments]
 
     rel_path = Path(*safe_segments)
     rel_posix = rel_path.as_posix()
@@ -425,32 +552,70 @@ def _safe_local_relpath(
     return rel_path
 
 
+def _resolve_vite_chunk_base(
+    asset_final_url: str,
+    raw_ref: str,
+    html_base_url: str,
+) -> str:
+    """
+    Derive the true Vite base URL for lazy chunk references even when the snapshot started
+    on a slashless sub-path (/panel) or deep SPA route (/app/dashboard/overview).
+    """
+    if raw_ref.startswith(("http://", "https://", "//", "/", "./", "../")):
+        return asset_final_url
+
+    ref_clean = raw_ref.lstrip("./")
+    if "/" not in ref_clean:
+        return asset_final_url
+
+    first_dir = ref_clean.split("/", 1)[0]
+    parsed_asset = urllib.parse.urlsplit(asset_final_url)
+    asset_dir_segs = [s for s in parsed_asset.path.split("/")[:-1] if s]
+    for idx in range(len(asset_dir_segs) - 1, -1, -1):
+        if asset_dir_segs[idx] == first_dir:
+            base_segs = asset_dir_segs[:idx]
+            base_path = "/" + "/".join(base_segs) + ("/" if base_segs else "")
+            return urllib.parse.urlunsplit(
+                (parsed_asset.scheme, parsed_asset.netloc, base_path, "", "")
+            )
+
+    return html_base_url
+
+
 def fetch_snapshot(
     url: str,
     out_dir: Path,
     *,
     allow_private: bool = False,
+    allow_origins: list[str] | None = None,
     follow_chunks: bool = False,
-    max_files: int = DEFAULT_MAX_FILES,
+    max_files: int | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> dict[str, Any]:
     """
-    Download a read-only static snapshot of index.html + same-origin JS/CSS assets
-    (and optional lazy Vite chunks via --follow-chunks) into out_dir + snapshot-meta.json.
+    Download a read-only static snapshot of index.html + same-origin (and optional
+    --allow-origin CDN) JS/CSS assets and optional lazy Vite chunks into out_dir + snapshot-meta.json.
     """
-    if max_files < 1:
+    effective_max_files = (
+        max_files
+        if max_files is not None
+        else (DEFAULT_MAX_FILES_CHUNKS if follow_chunks else DEFAULT_MAX_FILES)
+    )
+    if effective_max_files < 1:
         raise ValueError("--max-files must be >= 1")
     if max_bytes < 1:
         raise ValueError("--max-bytes must be >= 1")
     if timeout <= 0:
         raise ValueError("--timeout must be > 0")
 
+    extra_allowed_origins = {_parse_origin_arg(o) for o in (allow_origins or []) if o}
+
     started = time.perf_counter()
     clean_url = urllib.parse.urldefrag(url.strip()).url
 
-    # 1. Fetch index.html (with per-hop SSRF + IP-pinned connections)
+    # 1. Fetch index.html (with per-hop SSRF + IP-pinned connections + zip-bomb-safe gzip)
     final_url, index_status, index_ct, index_bytes = _download_single_url(
         clean_url,
         allow_private=allow_private,
@@ -463,6 +628,7 @@ def fetch_snapshot(
 
     origin_tuple = _origin_of(final_url)
     origin_str = _format_origin(origin_tuple)
+    allowed_origins_set: set[tuple[str, str, int]] = {origin_tuple} | extra_allowed_origins
 
     out_dir.mkdir(parents=True, exist_ok=True)
     index_path = out_dir / "index.html"
@@ -484,12 +650,17 @@ def fetch_snapshot(
     used_paths: set[str] = {"index.html"}
     total_bytes = len(index_bytes)
 
-    # 2. Seed BFS queue with static asset references from index.html
+    # 2. Seed BFS queue with static asset references from index.html (respecting <base href>)
     parser = _StaticAssetHTMLParser()
     parser.feed(index_bytes.decode("utf-8", errors="replace"))
+    html_base_url = (
+        urllib.parse.urljoin(final_url, parser.base_href)
+        if parser.base_href
+        else final_url
+    )
 
     queue: deque[tuple[str, str, str]] = deque(
-        (raw_ref, tag_kind, final_url) for raw_ref, tag_kind in parser.assets
+        (raw_ref, tag_kind, html_base_url) for raw_ref, tag_kind in parser.assets
     )
     seen_asset_urls: set[str] = {final_url}
     warned_max_files = False
@@ -507,7 +678,7 @@ def fetch_snapshot(
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "unsupported_scheme"})
             continue
 
-        if _origin_of(resolved) != origin_tuple:
+        if _origin_of(resolved) not in allowed_origins_set:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "cross_origin"})
             continue
 
@@ -515,11 +686,11 @@ def fetch_snapshot(
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "api_path_blocked"})
             continue
 
-        if len(downloaded) >= max_files:
+        if len(downloaded) >= effective_max_files:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "max_files_reached"})
             if not warned_max_files:
                 warnings.append(
-                    f"Reached --max-files limit ({max_files}); remaining static assets were skipped."
+                    f"Reached --max-files limit ({effective_max_files}); remaining static assets were skipped."
                 )
                 warned_max_files = True
             continue
@@ -541,7 +712,7 @@ def fetch_snapshot(
                 max_bytes=remaining_bytes,
                 timeout=timeout,
                 user_agent=user_agent,
-                expected_origin=origin_tuple,
+                allowed_origins=allowed_origins_set,
             )
         except LimitExceededError:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "max_bytes_exceeded"})
@@ -560,7 +731,19 @@ def fetch_snapshot(
             warnings.append(f"Failed to download static asset {resolved}: {exc}")
             continue
 
-        rel_path = _safe_local_relpath(asset_final_url, tag_kind, out_dir, used_paths)
+        asset_origin = _origin_of(asset_final_url)
+        origin_subdir = None
+        if asset_origin != origin_tuple:
+            _sc, _host, _port = asset_origin
+            origin_subdir = f"{_host}_{_port}"
+
+        rel_path = _safe_local_relpath(
+            asset_final_url,
+            tag_kind,
+            out_dir,
+            used_paths,
+            origin_subdir=origin_subdir,
+        )
         dest_path = out_dir / rel_path
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_bytes(body)
@@ -579,18 +762,17 @@ def fetch_snapshot(
         )
 
         # 3. Optional lazy-loaded Vite chunk discovery (__vite__mapDeps + hashed asset refs)
-        #    Preserves sub-path base URLs (e.g. /panel/), custom build.assetsDir (e.g. static/),
-        #    and full external URLs (routed cleanly to cross_origin skip without bogus 404s).
+        #    Derives true Vite base from asset_final_url to handle slashless sub-paths (/panel),
+        #    deep SPA routes (/app/dashboard/overview), custom assetsDir, <base href>, and CDNs.
         if follow_chunks and rel_path.suffix.lower() in JS_CHUNK_EXTENSIONS:
             js_text = body.decode("utf-8", errors="replace")
             chunk_info = pl.extract_vite_chunk_refs_raw(js_text)
             for dep in chunk_info["map_deps"]:
-                queue.append((dep, "vite_map_dep", final_url))
+                dep_base = _resolve_vite_chunk_base(asset_final_url, dep, html_base_url)
+                queue.append((dep, "vite_map_dep", dep_base))
             for ref in chunk_info["raw_refs"]:
-                if ref.startswith(("http://", "https://", "//", "/", "./", "../")):
-                    queue.append((ref, "vite_chunk_ref", asset_final_url))
-                else:
-                    queue.append((ref, "vite_chunk_ref", final_url))
+                ref_base = _resolve_vite_chunk_base(asset_final_url, ref, html_base_url)
+                queue.append((ref, "vite_chunk_ref", ref_base))
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     meta: dict[str, Any] = {
@@ -600,13 +782,14 @@ def fetch_snapshot(
         "requested_url": clean_url,
         "final_url": final_url,
         "origin": origin_str,
+        "allowed_origins": sorted(_format_origin(o) for o in allowed_origins_set),
         "output_dir": str(out_dir),
         "elapsed_ms": elapsed_ms,
         "user_agent": user_agent,
         "allow_private": allow_private,
         "follow_chunks": follow_chunks,
         "limits": {
-            "max_files": max_files,
+            "max_files": effective_max_files,
             "max_bytes": max_bytes,
             "timeout": timeout,
         },
@@ -689,16 +872,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow private, loopback, and link-local IPs (for local dev/lab testing only)",
     )
     parser.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="Allow fetching static assets from an additional CDN origin (repeatable, e.g. https://cdn.example.com)",
+    )
+    parser.add_argument(
         "--follow-chunks",
         action="store_true",
-        help="Also fetch same-origin lazy Vite chunks listed in __vite__mapDeps / JS chunk refs",
+        help="Also fetch allowed-origin lazy Vite chunks listed in __vite__mapDeps / JS chunk refs",
     )
     parser.add_argument(
         "--max-files",
         type=int,
-        default=DEFAULT_MAX_FILES,
+        default=None,
         metavar="N",
-        help=f"Maximum total files to download including index.html (default: {DEFAULT_MAX_FILES})",
+        help=(
+            f"Maximum total files to download including index.html "
+            f"(default: {DEFAULT_MAX_FILES}, or {DEFAULT_MAX_FILES_CHUNKS} with --follow-chunks)"
+        ),
     )
     parser.add_argument(
         "--max-bytes",
@@ -752,6 +945,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="SCORE",
         help="Exit with code 2 if OPSEC risk score exceeds SCORE (0-100; requires --scan or --diff)",
     )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="Exclude files matching GLOB during --scan or --diff (repeatable)",
+    )
     return parser
 
 
@@ -784,6 +984,7 @@ def main(argv: list[str] | None = None) -> int:
             args.url,
             out_dir,
             allow_private=args.allow_private,
+            allow_origins=args.allow_origin,
             follow_chunks=args.follow_chunks,
             max_files=args.max_files,
             max_bytes=args.max_bytes,
@@ -795,7 +996,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.scan:
-        result = pl.scan_target(out_dir)
+        result = pl.scan_target(out_dir, exclude=args.exclude)
         if args.json_out != "-":
             print(format_fetch_terminal(meta))
         pl._emit_outputs(result, pl.format_scan_terminal, args.json_out, args.html_out)
@@ -805,7 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.diff_old:
         try:
-            result = pl.diff_targets(Path(args.diff_old), out_dir)
+            result = pl.diff_targets(Path(args.diff_old), out_dir, exclude=args.exclude)
         except FileNotFoundError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1

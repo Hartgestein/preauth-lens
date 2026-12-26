@@ -522,8 +522,8 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.3.1")
-        self.assertEqual(pl.VERSION, "1.3.1")
+        self.assertEqual(meta["project"]["version"], "1.4.0")
+        self.assertEqual(pl.VERSION, "1.4.0")
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
@@ -881,7 +881,7 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
             kinds,
             {
                 "aws_key",
-                "gcp_api_key",
+                "public_client_key",
                 "github_token",
                 "slack_token",
                 "stripe_key",
@@ -890,6 +890,10 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
             },
         )
         self.assertEqual(len(res["secrets"]), 7)
+        pub_entries = [s for s in res["secrets"] if s["kind"] == "public_client_key"]
+        self.assertEqual(len(pub_entries), 1)
+        self.assertEqual(pub_entries[0]["severity"], "info")
+        self.assertEqual(pub_entries[0]["provider"], "firebase_gcp_api_key")
 
     def test_rbac_two_tier_confidence_prevents_ui_word_false_positives(self) -> None:
         # Pure UI component words without role context must yield 0 RBAC roles
@@ -972,6 +976,214 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
             self.assertEqual(len(pem_secrets), 2)
             self.assertEqual({s["file"] for s in pem_secrets}, {"a.js", "b.js"})
             self.assertEqual(len({s["fingerprint"] for s in pem_secrets}), 2)
+
+
+class TestV140HardeningAndErgonomics(unittest.TestCase):
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "preauth_lens.py"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_critical_secret_floor_and_public_client_key_separation(self) -> None:
+        aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+        pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        pk_live = "pk_live_" + "9xK4mQ7vR2nL8pW3zT6yB5cF"
+        pk_test = "pk_test_" + "8yL3nR6wS1mK7qV2aU5zC4dG"
+        firebase_key = "AIza" + "SyB9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS9A"
+        # Minimal synthetic Supabase anon JWT: {"iss":"supabase","role":"anon"}
+        supa_anon_jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJhbm9uIn0."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            aws_js = tmp_dir / "aws.js"
+            aws_js.write_text(f'export const k="{aws_key}";\n', encoding="utf-8")
+
+            pem_js = tmp_dir / "pem.js"
+            pem_js.write_text(
+                f'export const p="{pem_hdr}\\nMIIEKEYDATA1234567890";\n', encoding="utf-8"
+            )
+
+            pub_js = tmp_dir / "public-keys.js"
+            pub_js.write_text(
+                f'const cfg={{stripe:"{pk_live}",stripeTest:"{pk_test}",'
+                f'firebaseApiKey:"{firebase_key}",'
+                f'supabase_anon_key:"sb_anon_9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS",'
+                f'jwt:"{supa_anon_jwt}"}};\n',
+                encoding="utf-8",
+            )
+
+            # 1. Isolated AWS key -> >= 75 [Critical] & --fail-above 50 exits 2
+            aws_res = pl.scan_target(aws_js)
+            self.assertGreaterEqual(aws_res["risk"]["score"], 75)
+            self.assertEqual(aws_res["risk"]["band"], "Critical (Pre-Auth OPSEC)")
+            self.assertTrue(aws_res["risk"]["critical_secret_floor_applied"])
+            self.assertEqual(
+                self._run_cli("scan", str(aws_js), "--fail-above", "50").returncode, 2
+            )
+
+            # 2. Isolated PEM key -> >= 75 [Critical] & --fail-above 50 exits 2
+            pem_res = pl.scan_target(pem_js)
+            self.assertGreaterEqual(pem_res["risk"]["score"], 75)
+            self.assertEqual(pem_res["risk"]["band"], "Critical (Pre-Auth OPSEC)")
+            self.assertEqual(
+                self._run_cli("scan", str(pem_js), "--fail-above", "50").returncode, 2
+            )
+
+            # 3. Public client keys (Stripe pk_live/pk_test, Firebase AIza, Supabase anon)
+            #    must NOT trigger critical secret score or +18 secret penalty
+            pub_res = pl.scan_target(pub_js)
+            self.assertEqual(pub_res["risk"]["score"], 0)
+            self.assertEqual(pub_res["risk"]["band"], "Low")
+            self.assertEqual(pub_res["summary"]["secrets"], 0)
+            self.assertEqual(pub_res["summary"]["public_client_keys"], 5)
+            for item in pub_res["findings"]["secrets"]:
+                self.assertEqual(item["kind"], "public_client_key")
+                self.assertEqual(item["severity"], "info")
+            self.assertEqual(
+                self._run_cli("scan", str(pub_js), "--fail-above", "50").returncode, 0
+            )
+
+    def test_fp_cleanup_root_mui_ts_paths_version_sql_and_quotes(self) -> None:
+        js = (
+            'function mount(el,mode){if(el.id==="root"||mode==="editor")return 1;'
+            'switch(el.tag){case"root":return 2;}}\n'
+            'const tableProps={enableSorting:true,disableBackdropClick:!0,enableColumnFilters:!1};\n'
+            'const buildPath="/home/runner/work/app/src/index.ts";\n'
+            'const tsxPath="/src/components/App.tsx";\n'
+            'const jsxPath="/src/components/Btn.jsx";\n'
+            'const pkg={version:"10.2.3.4",release:"10.4.5.6",tag:"v 10.7.8.9"};\n'
+            'const sql="GRANT ALL ON secrets TO user";\n'
+            'const concat="a " + config.internal + "b";\n'
+            'const concat2="foo." + cache.local + "bar";\n'
+            'const tpl=`Connecting to ${u}@api.corp:8443/v1`;\n'
+        )
+        self.assertEqual(pl.extract_rbac(js)["roles"], [])
+        self.assertEqual(pl.extract_feature_flags(js), [])
+        self.assertEqual(pl.extract_api_surface(js), {})
+
+        infra = pl.extract_infra_leaks(js)
+        self.assertEqual(infra["sql_db"], ["GRANT ALL ON secrets TO user"])
+        self.assertEqual(infra["internal_net"], ["api.corp:8443"])
+
+        # Genuine explicit root role context must still work
+        real_root = 'if(user.role==="root")allow();'
+        rbac_root = pl.extract_rbac(real_root)
+        self.assertEqual(rbac_root["roles"], ["root"])
+        self.assertEqual(rbac_root["privileged_roles"], ["root"])
+
+    def test_missing_patterns_single_seg_api_concat_custom_router_and_dynamic_rbac(self) -> None:
+        js = (
+            'api.get("/users");\n'
+            'fetch(`${API_URL}/health`);\n'
+            'fetch("/api/" + "v1/secret", {method:"POST"});\n'
+            'const CUSTOM_TABS=["/modul/analiz","/uygulamalar/raporlar"];\n'
+            'const MATRIX={billing_manager:["invoices:write","invoices:read"],'
+            'support_l2:["tickets:all"]};\n'
+        )
+        apis = pl.extract_api_surface(js)
+        self.assertIn("/users", apis)
+        self.assertEqual(apis["/users"]["methods"], ["GET"])
+        self.assertIn("/health", apis)
+        self.assertIn("/api/v1/secret", apis)
+        self.assertEqual(apis["/api/v1/secret"]["methods"], ["POST"])
+        self.assertNotIn("/modul/analiz", apis)
+        self.assertNotIn("/uygulamalar/raporlar", apis)
+
+        routes = pl.extract_routes(js)
+        self.assertIn("/modul/analiz", routes["all"])
+        self.assertIn("/uygulamalar/raporlar", routes["all"])
+
+        rbac = pl.extract_rbac(js)
+        self.assertIn("billing_manager", rbac["roles"])
+        self.assertIn("support_l2", rbac["roles"])
+        self.assertEqual(
+            rbac["permission_matrix"]["billing_manager"],
+            ["invoices:read", "invoices:write"],
+        )
+        self.assertEqual(rbac["permission_matrix"]["support_l2"], ["tickets:all"])
+
+    def test_provenance_sources_exclude_glob_and_collapsible_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            dist = tmp_dir / "dist"
+            assets = dist / "assets"
+            assets.mkdir(parents=True)
+
+            (assets / "app-11223344.js").write_text(
+                'api.get("/users");\n'
+                'const r=[{path:"/admin/panel"}];\n'
+                'if(user.role==="admin"){}\n'
+                'const f={enableAuditV2:!0};\n'
+                'const h="https://vault.corp.internal";\n',
+                encoding="utf-8",
+            )
+            (assets / "vendor-react-dom-99887766.js").write_text(
+                'api.get("/vendor/noisy-endpoint");\n'
+                'const s="kubectl get pods";\n',
+                encoding="utf-8",
+            )
+
+            # Without --exclude: both files scanned + provenance recorded for every category
+            full_res = pl.scan_target(dist)
+            f = full_res["findings"]
+            self.assertEqual(full_res["summary"]["files_scanned"], 2)
+            self.assertEqual(full_res["summary"]["files_excluded"], 0)
+            self.assertEqual(
+                f["api_endpoints"]["/users"]["sources"], ["assets/app-11223344.js"]
+            )
+            self.assertEqual(
+                f["routes"]["sources"]["/admin/panel"], ["assets/app-11223344.js"]
+            )
+            self.assertEqual(
+                f["rbac"]["sources"]["admin"], ["assets/app-11223344.js"]
+            )
+            self.assertEqual(
+                f["feature_flag_sources"]["enableAuditV2"], ["assets/app-11223344.js"]
+            )
+            self.assertEqual(
+                f["infra_leaks"]["sources"]["https://vault.corp.internal"],
+                ["assets/app-11223344.js"],
+            )
+            for cat in ("api_endpoints", "routes", "rbac", "feature_flags", "infra_leaks"):
+                self.assertIn(cat, f["sources"])
+
+            # With --exclude "*vendor*" via CLI: vendor bundle dropped cleanly
+            proc = self._run_cli(
+                "scan", str(dist), "--exclude", "*vendor*", "--json", "-"
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            excl_payload = json.loads(proc.stdout)
+            self.assertEqual(excl_payload["summary"]["files_scanned"], 1)
+            self.assertEqual(excl_payload["summary"]["files_excluded"], 1)
+            self.assertIn("/users", excl_payload["findings"]["api_endpoints"])
+            self.assertNotIn(
+                "/vendor/noisy-endpoint", excl_payload["findings"]["api_endpoints"]
+            )
+
+            # Diff HTML folds UNCHANGED chunks and mapDeps ~ inside <details class="fold-block">
+            diff_res = pl.diff_targets(V1_DIST, V2_DIST)
+            diff_html = pl.render_html_report(diff_res)
+            self.assertIn('<details class="fold-block">', diff_html)
+            self.assertIn("UNCHANGED files &amp; chunks", diff_html)
+            self.assertIn("mapDeps ~ hash rotations", diff_html)
+
+    def test_dead_constants_removed(self) -> None:
+        for dead in (
+            "ASSET_EXTENSIONS",
+            "RE_RBAC_MAP_ENTRY",
+            "RE_ROLE_LITERAL",
+            "RE_HOST_PREFIX",
+            "ROLE_ALT",
+        ):
+            self.assertFalse(hasattr(pl, dead), f"Dead constant still present: {dead}")
 
 
 if __name__ == "__main__":

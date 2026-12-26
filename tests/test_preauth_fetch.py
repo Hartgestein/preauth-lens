@@ -1,4 +1,5 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import gzip
 import json
 from pathlib import Path
 import socket
@@ -454,7 +455,7 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                 )
 
     def test_v131_follow_chunks_subpath_custom_assets_dir_and_full_cdn_url(self) -> None:
-        self.assertEqual(pf.VERSION, "1.3.1")
+        self.assertEqual(pf.VERSION, "1.4.0")
         routes: dict[str, tuple[int, str, bytes]] = {
             "/panel/": (
                 200,
@@ -511,6 +512,265 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                         f"Unexpected request outside /panel/: {req_path}",
                     )
                     self.assertNotIn("https://", req_path)
+
+
+class TestV140FetcherHardening(unittest.TestCase):
+    def _run_fetch_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "preauth_fetch.py"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_allow_origin_fetches_cdn_assets_and_blocks_unlisted_origins(self) -> None:
+        cdn_routes = {
+            "/assets/app-11223344.js": (
+                200,
+                "application/javascript; charset=utf-8",
+                b'import"./lazy-55667788.js";export const a=()=>fetch("/api/v1/cdn-ep");',
+            ),
+            "/assets/lazy-55667788.js": (
+                200,
+                "application/javascript; charset=utf-8",
+                b'export const b=()=>fetch("/api/v1/cdn-lazy");',
+            ),
+        }
+        with _MockSPAServer(cdn_routes) as cdn_srv:
+            app_routes = {
+                "/": (
+                    200,
+                    "text/html; charset=utf-8",
+                    (
+                        '<!doctype html><html><head>'
+                        f'<script type="module" src="{cdn_srv.base_url}/assets/app-11223344.js"></script>'
+                        '<script src="https://evil.unlisted.example/tracker.js"></script>'
+                        '</head><body></body></html>'
+                    ).encode("utf-8"),
+                ),
+            }
+            with _MockSPAServer(app_routes) as app_srv:
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_dir = Path(tmp)
+                    snap_no_cdn = tmp_dir / "no_cdn"
+                    meta_no_cdn = pf.fetch_snapshot(
+                        f"{app_srv.base_url}/", snap_no_cdn, allow_private=True
+                    )
+                    self.assertEqual(meta_no_cdn["total_files"], 1)
+
+                    snap_cdn = tmp_dir / "with_cdn"
+                    proc = self._run_fetch_cli(
+                        f"{app_srv.base_url}/",
+                        "--allow-private",
+                        "--allow-origin",
+                        cdn_srv.base_url,
+                        "--follow-chunks",
+                        "--out",
+                        str(snap_cdn),
+                        "--scan",
+                        "--json",
+                        str(tmp_dir / "cdn-scan.json"),
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    meta_cdn = json.loads(
+                        (snap_cdn / "snapshot-meta.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(meta_cdn["total_files"], 3)
+                    self.assertIn(cdn_srv.base_url, meta_cdn["allowed_origins"])
+                    reasons = {item["url"]: item["reason"] for item in meta_cdn["skipped"]}
+                    self.assertEqual(
+                        reasons["https://evil.unlisted.example/tracker.js"], "cross_origin"
+                    )
+                    scan_data = json.loads(
+                        (tmp_dir / "cdn-scan.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("/api/v1/cdn-ep", scan_data["findings"]["api_endpoints"])
+                    self.assertIn("/api/v1/cdn-lazy", scan_data["findings"]["api_endpoints"])
+
+    def test_gzip_decompression_and_zip_bomb_protection(self) -> None:
+        legit_js = b'export const ok=()=>fetch("/api/v1/gzip-ok");'
+        gz_legit = gzip.compress(legit_js)
+        # Zip bomb: 120 KB of zeros compresses to < 300 bytes
+        gz_bomb = gzip.compress(b"A" * 120_000)
+        self.assertLess(len(gz_bomb), 1000)
+
+        routes = {
+            "/": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script src="/assets/legit-11223344.js"></script>'
+                    '<script src="/assets/bomb-99887766.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/assets/legit-11223344.js": (
+                200,
+                "application/javascript",
+                gz_legit,
+                {"Content-Encoding": "gzip"},
+            ),
+            "/assets/bomb-99887766.js": (
+                200,
+                "application/javascript",
+                gz_bomb,
+                {"Content-Encoding": "gzip"},
+            ),
+        }
+
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "gz_snap"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    max_bytes=4096,
+                )
+                # Legit gzip asset must be transparently decompressed & saved
+                legit_path = out_dir / "assets" / "legit-11223344.js"
+                self.assertTrue(legit_path.exists())
+                self.assertEqual(legit_path.read_bytes(), legit_js)
+                # Zip bomb must be blocked cleanly without exceeding max_bytes
+                self.assertFalse((out_dir / "assets" / "bomb-99887766.js").exists())
+                reasons = {item["url"]: item["reason"] for item in meta["skipped"]}
+                self.assertEqual(
+                    reasons[f"{srv.base_url}/assets/bomb-99887766.js"],
+                    "max_bytes_exceeded",
+                )
+
+    def test_base_href_preload_script_slashless_subpath_and_deep_spa_route(self) -> None:
+        # Scenario A: <base href="/portal/"> + <link rel="preload" as="script">
+        routes_base = {
+            "/start": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<base href="/portal/">'
+                    '<link rel="preload" as="script" href="assets/pre-11223344.js">'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/portal/assets/pre-11223344.js": (
+                200,
+                "application/javascript",
+                b'export const pre=1;',
+            ),
+        }
+        with _MockSPAServer(routes_base) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "base_snap"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/start", out_dir, allow_private=True
+                )
+                self.assertEqual(meta["total_files"], 2)
+                self.assertTrue((out_dir / "portal" / "assets" / "pre-11223344.js").exists())
+
+        # Scenario B: Deep SPA route (/app/dashboard/overview) + slashless sub-path (/panel)
+        routes_deep = {
+            "/app/dashboard/overview": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script type="module" src="/app/assets/index-12345678.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/app/assets/index-12345678.js": (
+                200,
+                "application/javascript",
+                b'const __vite__mapDeps=(i,d=["assets/Admin-87654321.js"])=>i.map(x=>d[x]);',
+            ),
+            "/app/assets/Admin-87654321.js": (
+                200,
+                "application/javascript",
+                b'export const a=()=>fetch("/api/admin/deep-ok");',
+            ),
+            "/panel": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script type="module" src="/panel/static/index-A1B2C3D4.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/panel/static/index-A1B2C3D4.js": (
+                200,
+                "application/javascript",
+                b'const __vite__mapDeps=(i,d=["static/Lazy-55667788.js"])=>i.map(x=>d[x]);',
+            ),
+            "/panel/static/Lazy-55667788.js": (
+                200,
+                "application/javascript",
+                b'export const ok=1;',
+            ),
+        }
+        with _MockSPAServer(routes_deep) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                deep_dir = Path(tmp) / "deep_snap"
+                meta_deep = pf.fetch_snapshot(
+                    f"{srv.base_url}/app/dashboard/overview",
+                    deep_dir,
+                    allow_private=True,
+                    follow_chunks=True,
+                )
+                self.assertEqual(meta_deep["total_files"], 3)
+                self.assertTrue((deep_dir / "app" / "assets" / "Admin-87654321.js").exists())
+
+                panel_dir = Path(tmp) / "panel_snap"
+                meta_panel = pf.fetch_snapshot(
+                    f"{srv.base_url}/panel",
+                    panel_dir,
+                    allow_private=True,
+                    follow_chunks=True,
+                )
+                self.assertEqual(meta_panel["total_files"], 3)
+                self.assertTrue((panel_dir / "panel" / "static" / "Lazy-55667788.js").exists())
+
+    def test_follow_chunks_default_max_files_60_and_windows_reserved_names(self) -> None:
+        routes = {
+            "/": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script src="/assets/CON.js"></script>'
+                    '<script src="/assets/NUL.js"></script>'
+                    '<script src="/assets/COM1.chunk.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/assets/CON.js": (200, "application/javascript", b"export const c=1;"),
+            "/assets/NUL.js": (200, "application/javascript", b"export const n=2;"),
+            "/assets/COM1.chunk.js": (200, "application/javascript", b"export const m=3;"),
+        }
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                snap_no_follow = Path(tmp) / "no_follow"
+                meta_no_follow = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    snap_no_follow,
+                    allow_private=True,
+                    follow_chunks=False,
+                )
+                self.assertEqual(meta_no_follow["limits"]["max_files"], 20)
+                self.assertTrue((snap_no_follow / "assets" / "_CON.js").exists())
+                self.assertTrue((snap_no_follow / "assets" / "_NUL.js").exists())
+                self.assertTrue((snap_no_follow / "assets" / "_COM1.chunk.js").exists())
+
+                snap_follow = Path(tmp) / "with_follow"
+                meta_follow = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    snap_follow,
+                    allow_private=True,
+                    follow_chunks=True,
+                )
+                self.assertEqual(meta_follow["limits"]["max_files"], 60)
 
 
 if __name__ == "__main__":
