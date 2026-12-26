@@ -8,7 +8,7 @@ Strict scope boundary (Path A):
 """
 
 from ._version import VERSION, __version__
-from .cli import _emit_outputs, build_arg_parser, main
+from .cli import _emit_outputs, build_arg_parser, emit_outputs, has_diff_regression, main
 from .diff import build_deploy_summary, diff_targets
 from .extractors import (
     extract_api_surface,
@@ -85,6 +85,8 @@ __all__ = [
     "render_html_report",
     "render_sarif_report",
     "build_arg_parser",
+    "emit_outputs",
+    "has_diff_regression",
     "_emit_outputs",
     "main",
 ]

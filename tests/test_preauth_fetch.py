@@ -931,6 +931,74 @@ class TestV150FetcherSecurityAndEdgeCases(unittest.TestCase):
                 )
             self.assertIn("downgrade", str(ctx.exception).lower())
 
+    def test_v151_bugfixes_bad_port_base_dot_api_chunk_case_collision_and_interleave(self) -> None:
+        # 1. Dual-stack IP family interleave
+        interleaved = pf._interleave_ip_families(["2001:db8::1", "2001:db8::2", "2001:db8::3", "93.184.216.34"])
+        self.assertEqual(interleaved[0], "93.184.216.34")
+        self.assertEqual(interleaved[1], "2001:db8::1")
+
+        # 2. _resolve_vite_chunk_base distinguishes map_deps (base:'./') vs relative JS import
+        base_map = pf._resolve_vite_chunk_base(
+            "https://site.com/assets/index-1234.js", "./assets/Admin-5678.js", "https://site.com/", is_map_dep=True
+        )
+        self.assertEqual(base_map, "https://site.com/")
+
+        # 3. --allow-origin rejects path components
+        with self.assertRaises(ValueError):
+            pf._parse_origin_arg("https://cdn.jsdelivr.net/npm/org")
+
+        # 4. Static JS under /assets/api/ is allowed; non-static /app/api/v1/users is blocked
+        self.assertFalse(pf._is_blocked_api_path("/assets/api/client-a1b2c3d4.js"))
+        self.assertTrue(pf._is_blocked_api_path("/app/api/v1/users"))
+
+        # 5. Bad port link does not crash snapshot; App.js vs app.js case-collision handled cleanly;
+        #    redirect to /api/ is blocked
+        routes = {
+            "/": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script src="https://example.com:99999/bad.js"></script>'
+                    '<script src="/assets/api/client-A1B2C3D4.js"></script>'
+                    '<script src="/assets/App.js"></script>'
+                    '<script src="/assets/app.js"></script>'
+                    '<script src="/assets/redir.js"></script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            "/assets/api/client-A1B2C3D4.js": (200, "application/javascript", b"export const c=1;"),
+            "/assets/App.js": (200, "application/javascript", b"export const big=1;"),
+            "/assets/app.js": (200, "application/javascript", b"export const small=2;"),
+            "/assets/redir.js": (302, "text/plain", b"", {"Location": "/api/internal"}),
+            "/api/internal": (200, "application/json", b'{"secret":true}'),
+        }
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "v151_snap"
+                meta = pf.fetch_snapshot(f"{srv.base_url}/", out_dir, allow_private=True)
+                local_paths = {d["local_path"] for d in meta["downloaded"]}
+                self.assertIn("assets/api/client-A1B2C3D4.js", local_paths)
+                # Case-insensitive collision must produce two distinct filenames
+                app_files = [p for p in local_paths if p.lower().startswith("assets/app")]
+                self.assertEqual(len(app_files), 2)
+                # Redirect to /api/internal must be blocked and never requested
+                self.assertNotIn("/api/internal", [p for p, _ in srv.requests_seen])
+                reasons = {s["url"]: s["reason"] for s in meta["skipped"]}
+                self.assertEqual(reasons["https://example.com:99999/bad.js"], "invalid_url")
+                self.assertIn("ssrf_blocked", reasons[f"{srv.base_url}/assets/redir.js"])
+
+        # 6. CLI invalid target URL returns exit code 1 cleanly (no traceback)
+        proc = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "preauth_fetch.py"), "http://[invalid"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Error:", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

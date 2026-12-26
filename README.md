@@ -28,6 +28,7 @@ Modern React/Vite/Webpack Single Page Applications (SPAs) often ship the entire 
   - `--exclude <glob>` (repeatable) to filter vendor or baseline bundles (`--exclude "*vendor*" --exclude "*react-dom*"`).
   - `--config <path.json>` to add custom roles, route segments, feature flag keywords, CLI flags, or public/ignored endpoint patterns.
   - `--fail-above <0-100>` exits with code `2` when the OPSEC risk score exceeds your threshold (`0` otherwise).
+  - `--fail-on-regression` (`diff` mode) exits with code `2` when `score_delta > 0` or new secrets, internal infra leaks, or source maps are introduced — ideal for legacy SPAs that cannot yet pass a strict absolute threshold.
 
 ---
 
@@ -127,7 +128,7 @@ preauth-lens-fetch http://127.0.0.1:4173 --allow-private --follow-chunks --out .
 
 ```text
 ========================================================================
-preauth-lens v1.5.0 | SPA OPSEC Audit Report
+preauth-lens v1.5.1 | SPA OPSEC Audit Report
 ========================================================================
 Target      : tests\fixtures\v1_dist
 Scanned     : 4 file(s) (5.9 ms)
@@ -145,7 +146,7 @@ OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]
 
 ```text
 ========================================================================
-preauth-lens v1.5.0 | Semantic JS Diff Report
+preauth-lens v1.5.1 | Semantic JS Diff Report
 ========================================================================
 Old            : tests\fixtures\v1_dist
 New            : tests\fixtures\v2_dist
@@ -216,9 +217,9 @@ jobs:
 
 ## Blue Team Remediation
 
-When a build scores in the High or Critical band, the structural fix is separating the minimal public login shell from the authenticated SPA bundle and enforcing authentication at the reverse proxy layer.
-
-See [docs/nginx-auth-request.conf](docs/nginx-auth-request.conf) for a complete reference Nginx configuration using `auth_request`, `.map` blocking, and `Cache-Control: private, no-store`.
+When a build scores in the High or Critical band, the structural fix depends on your auth architecture:
+- **Cookie / BFF / internal panels:** separate the minimal public login shell from the authenticated SPA bundle and gate authenticated assets at the reverse proxy layer (see [docs/nginx-auth-request.conf](docs/nginx-auth-request.conf) for an `auth_request` + `.map` block reference).
+- **Stateless Bearer-JWT SPAs on static CDNs (Vercel, Cloudflare Pages, S3+CloudFront):** split the unauthenticated marketing/login app into a separate build/origin or strip internal admin routes, debug flags, and secrets at build time rather than disabling CDN caching.
 
 ---
 

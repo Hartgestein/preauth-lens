@@ -1454,6 +1454,25 @@ class TestV150RealWorldCalibrationAndFixes(unittest.TestCase):
             self.assertTrue(any("/api/v1/billing/invoices" in m for m in d_msgs))
             self.assertTrue(any("/api/admin/webhooks/{param}/test" in m for m in d_msgs))
 
+    def test_diff_fail_on_regression_gate(self) -> None:
+        # v1_dist -> v2_dist has score_delta == 0 and no new secret/infra/sourcemap -> exit 0
+        p_ok = self._run_cli("diff", str(V1_DIST), str(V2_DIST), "--fail-on-regression")
+        self.assertEqual(p_ok.returncode, 0, msg=p_ok.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = Path(tmp) / "v1"
+            v2 = Path(tmp) / "v2"
+            v1.mkdir()
+            v2.mkdir()
+            (v1 / "app.js").write_text('export const a=()=>fetch("/api/v1/auth/login");\n', encoding="utf-8")
+            (v2 / "app.js").write_text(
+                'export const a=()=>fetch("/api/v1/auth/login");\n'
+                'const h="https://vault.corp.internal";\n',
+                encoding="utf-8",
+            )
+            p_reg = self._run_cli("diff", str(v1), str(v2), "--fail-on-regression")
+            self.assertEqual(p_reg.returncode, 2, msg=p_reg.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

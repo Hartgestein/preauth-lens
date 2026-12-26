@@ -59,7 +59,16 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 RE_API_BLOCKED_PATH = re.compile(r"(?:^|/)(?:api|graphql)(?:/|$)", re.IGNORECASE)
+STATIC_ASSET_PATH_EXTENSIONS = {".js", ".mjs", ".cjs", ".css", ".map"}
 RE_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+
+
+def _is_blocked_api_path(path: str) -> bool:
+    """Block /api/ and /graphql paths unless the path explicitly points to a static JS/CSS/map asset."""
+    clean = path or "/"
+    if Path(clean).suffix.lower() in STATIC_ASSET_PATH_EXTENSIONS:
+        return False
+    return bool(RE_API_BLOCKED_PATH.search(clean))
 
 
 class FetchError(Exception):
@@ -198,10 +207,14 @@ def _effective_port(parsed: urllib.parse.SplitResult) -> int:
 
 
 def _origin_of(url: str) -> tuple[str, str, int]:
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = _effective_port(parsed)
+    except ValueError as exc:
+        raise FetchError(f"Invalid URL '{url}': {exc}") from exc
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    return (scheme, host, _effective_port(parsed))
+    return (scheme, host, port)
 
 
 def _format_origin(origin: tuple[str, str, int]) -> str:
@@ -216,7 +229,10 @@ def _format_origin(origin: tuple[str, str, int]) -> str:
 def _parse_origin_arg(raw_origin: str) -> tuple[str, str, int]:
     """Validate and normalize a CLI --allow-origin value (e.g. https://cdn.example.com)."""
     cleaned = raw_origin.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --allow-origin '{raw_origin}': {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ValueError(
@@ -225,6 +241,10 @@ def _parse_origin_arg(raw_origin: str) -> tuple[str, str, int]:
     if not parsed.hostname:
         raise ValueError(
             f"Invalid --allow-origin '{raw_origin}': missing hostname"
+        )
+    if (parsed.path and parsed.path != "/") or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"Invalid --allow-origin '{raw_origin}': specify only scheme://host[:port] without a path or query"
         )
     try:
         port = _effective_port(parsed)
@@ -314,12 +334,36 @@ def validate_url_ssrf(url: str, allow_private: bool = False) -> list[str]:
     return resolved_ips
 
 
+def _interleave_ip_families(ips: list[str]) -> list[str]:
+    """Interleave IPv6 and IPv4 addresses so dual-stack CDNs fall back across families cleanly."""
+    v4: list[str] = []
+    v6: list[str] = []
+    for ip_str in ips:
+        try:
+            ver = ipaddress.ip_address(ip_str.split("%", 1)[0]).version
+        except ValueError:
+            v4.append(ip_str)
+            continue
+        if ver == 6:
+            v6.append(ip_str)
+        else:
+            v4.append(ip_str)
+    out: list[str] = []
+    for idx in range(max(len(v4), len(v6))):
+        if idx < len(v4):
+            out.append(v4[idx])
+        if idx < len(v6):
+            out.append(v6[idx])
+    return out
+
+
 def _open_pinned_request(
     parsed: urllib.parse.SplitResult,
     pinned_ips: list[str],
     *,
     timeout: float,
     headers: dict[str, str],
+    deadline: float | None = None,
 ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
     """Open an HTTP/HTTPS request directly to a pre-validated pinned IP (zero TOCTOU)."""
     scheme = parsed.scheme.lower()
@@ -329,16 +373,22 @@ def _open_pinned_request(
     if parsed.query:
         req_target = f"{req_target}?{parsed.query}"
 
+    ordered_ips = _interleave_ip_families(pinned_ips)
     last_exc: Exception | None = None
-    for pinned_ip in pinned_ips[:MAX_PINNED_IP_ATTEMPTS]:
+    for pinned_ip in ordered_ips[:MAX_PINNED_IP_ATTEMPTS]:
+        attempt_timeout = timeout
+        if deadline is not None:
+            attempt_timeout = deadline - time.monotonic()
+            if attempt_timeout <= 0:
+                raise FetchError(f"Request timed out after {timeout}s for {parsed.geturl()}")
         conn: http.client.HTTPConnection
         if scheme == "https":
             conn = _PinnedHTTPSConnection(
-                host=host, port=port, pinned_ip=pinned_ip, timeout=timeout
+                host=host, port=port, pinned_ip=pinned_ip, timeout=attempt_timeout
             )
         else:
             conn = _PinnedHTTPConnection(
-                host=host, port=port, pinned_ip=pinned_ip, timeout=timeout
+                host=host, port=port, pinned_ip=pinned_ip, timeout=attempt_timeout
             )
         try:
             conn.request("GET", req_target, headers=headers)
@@ -450,10 +500,9 @@ def _read_bounded_body(
             if piece:
                 out_chunks.append(piece)
 
-        remaining = max_bytes - decompressed_total
-        tail = decomp.flush(remaining + 1)
+        tail = decomp.flush()
         decompressed_total += len(tail)
-        if decompressed_total > max_bytes or decomp.unconsumed_tail:
+        if decompressed_total > max_bytes:
             raise LimitExceededError(
                 f"Decompressed gzip response exceeded remaining byte budget ({max_bytes} B) "
                 f"for {url}"
@@ -476,6 +525,7 @@ def _download_single_url(
     expected_origin: tuple[str, str, int] | None = None,
     allowed_origins: set[tuple[str, str, int]] | None = None,
     accept: str = "*/*",
+    block_api_paths: bool = False,
 ) -> tuple[str, int, str, bytes]:
     """
     Download one URL with per-hop origin allowlist + SSRF + IP-pinned connections + HTTPS downgrade block
@@ -483,7 +533,10 @@ def _download_single_url(
     Returns (final_url, status_code, content_type, body_bytes).
     """
     current_url = url
-    initial_scheme = urllib.parse.urlsplit(url).scheme.lower()
+    try:
+        initial_scheme = urllib.parse.urlsplit(url).scheme.lower()
+    except ValueError as exc:
+        raise FetchError(f"Invalid URL '{url}': {exc}") from exc
     deadline = time.monotonic() + timeout
     effective_allowed: set[tuple[str, str, int]] | None = allowed_origins
     if effective_allowed is None and expected_origin is not None:
@@ -494,11 +547,22 @@ def _download_single_url(
         if remaining_timeout <= 0:
             raise FetchError(f"Request timed out after {timeout}s for {current_url}")
 
+        try:
+            parsed = urllib.parse.urlsplit(current_url)
+        except ValueError as exc:
+            raise FetchError(f"Invalid URL '{current_url}': {exc}") from exc
+
         # Block HTTPS -> HTTP protocol downgrade redirects
-        current_scheme = urllib.parse.urlsplit(current_url).scheme.lower()
+        current_scheme = parsed.scheme.lower()
         if initial_scheme == "https" and current_scheme == "http":
             raise SSRFBlockedError(
                 f"HTTPS-to-HTTP downgrade redirect blocked: {current_url}"
+            )
+
+        # Block redirects targeting /api/ or /graphql paths for static asset fetches
+        if block_api_paths and _is_blocked_api_path(parsed.path or "/"):
+            raise SSRFBlockedError(
+                f"Redirect to blocked API path refused: {current_url}"
             )
 
         # Enforce allowed origin BEFORE DNS resolution to prevent DNS leaks on disallowed redirects
@@ -508,7 +572,6 @@ def _download_single_url(
             )
 
         pinned_ips = validate_url_ssrf(current_url, allow_private=allow_private)
-        parsed = urllib.parse.urlsplit(current_url)
         headers = {
             "User-Agent": user_agent,
             "Accept": accept,
@@ -517,7 +580,11 @@ def _download_single_url(
         }
 
         conn, resp = _open_pinned_request(
-            parsed, pinned_ips, timeout=remaining_timeout, headers=headers
+            parsed,
+            pinned_ips,
+            timeout=remaining_timeout,
+            headers=headers,
+            deadline=deadline,
         )
         try:
             status = int(resp.status)
@@ -570,13 +637,14 @@ def _infer_asset_ext(tag_kind: str, content_type: str) -> str:
     return ".js"
 
 
-def _has_file_dir_collision(rel_posix: str, used_paths: set[str]) -> bool:
-    """Return True if rel_posix equals, is a parent dir of, or is nested under an existing file path."""
-    if rel_posix in used_paths:
+def _has_file_dir_collision(rel_posix: str, used_paths_ci: set[str]) -> bool:
+    """Case-insensitive check whether rel_posix equals, is a parent dir of, or sits under an existing file."""
+    low = rel_posix.lower()
+    if low in used_paths_ci:
         return True
-    prefix = rel_posix + "/"
-    for existing in used_paths:
-        if existing.startswith(prefix) or rel_posix.startswith(existing + "/"):
+    prefix = low + "/"
+    for existing in used_paths_ci:
+        if existing.startswith(prefix) or low.startswith(existing + "/"):
             return True
     return False
 
@@ -610,6 +678,10 @@ def _safe_local_relpath(
         cleaned = RE_UNSAFE_FILENAME_CHARS.sub("_", seg).replace("\\", "_")
         cleaned = cleaned.strip(". ")
         if cleaned:
+            if len(cleaned) > 120:
+                ext = Path(cleaned).suffix[:16]
+                h = _sha256_bytes(cleaned.encode("utf-8"))[:10]
+                cleaned = f"{cleaned[:80]}-{h}{ext}"
             safe_segments.append(_sanitize_windows_reserved_segment(cleaned))
 
     default_ext = _infer_asset_ext(tag_kind, content_type)
@@ -641,6 +713,10 @@ def _safe_local_relpath(
         candidate = rel_path.with_name(f"{stem}-{url_hash}{suffix}")
         if _has_file_dir_collision(candidate.as_posix(), used_paths):
             candidate = Path("_assets", f"{stem}-{url_hash}{suffix}")
+        seq = 1
+        while _has_file_dir_collision(candidate.as_posix(), used_paths):
+            candidate = Path("_assets", f"{stem}-{url_hash}-{seq}{suffix}")
+            seq += 1
         rel_path = candidate
         rel_posix = rel_path.as_posix()
 
@@ -649,7 +725,7 @@ def _safe_local_relpath(
     if not resolved_dest.is_relative_to(resolved_root):
         raise FetchError(f"Refusing to write outside snapshot directory: {rel_path}")
 
-    used_paths.add(rel_posix)
+    used_paths.add(rel_posix.lower())
     return rel_path
 
 
@@ -657,15 +733,22 @@ def _resolve_vite_chunk_base(
     asset_final_url: str,
     raw_ref: str,
     html_base_url: str,
+    *,
+    is_map_dep: bool = False,
 ) -> str:
     """
     Derive the true Vite base URL for lazy chunk references even when the snapshot started
-    on a slashless sub-path (/panel) or deep SPA route (/app/dashboard/overview).
+    on a slashless sub-path (/panel), deep SPA route (/app/dashboard/overview), or base:'./'.
+    - `is_map_dep=True` (`__vite__mapDeps`): paths like `./assets/Admin.js` or `assets/Admin.js`
+      are relative to the Vite app base, NOT the JS chunk's own directory.
+    - `is_map_dep=False` (JS `import("./Chunk.js")`): relative `./` or `../` is relative to `asset_final_url`.
     """
-    if raw_ref.startswith(("http://", "https://", "//", "/", "./", "../")):
+    if raw_ref.startswith(("http://", "https://", "//", "/")):
+        return asset_final_url
+    if not is_map_dep and raw_ref.startswith(("./", "../")):
         return asset_final_url
 
-    ref_clean = raw_ref.lstrip("./")
+    ref_clean = raw_ref[2:] if raw_ref.startswith("./") else raw_ref
     if "/" not in ref_clean:
         return asset_final_url
 
@@ -792,21 +875,31 @@ def fetch_snapshot(
 
     while queue:
         raw_ref, tag_kind, base_url = queue.popleft()
-        resolved = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, raw_ref)).url
+        try:
+            resolved = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, raw_ref)).url
+            parsed_asset = urllib.parse.urlsplit(resolved)
+        except ValueError:
+            skipped.append({"url": raw_ref, "tag": tag_kind, "reason": "invalid_url"})
+            continue
         if not resolved or resolved in seen_asset_urls:
             continue
         seen_asset_urls.add(resolved)
 
-        parsed_asset = urllib.parse.urlsplit(resolved)
         if parsed_asset.scheme.lower() not in ("http", "https"):
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "unsupported_scheme"})
             continue
 
-        if _origin_of(resolved) not in allowed_origins_set:
+        try:
+            asset_req_origin = _origin_of(resolved)
+        except FetchError:
+            skipped.append({"url": resolved, "tag": tag_kind, "reason": "invalid_url"})
+            continue
+
+        if asset_req_origin not in allowed_origins_set:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "cross_origin"})
             continue
 
-        if RE_API_BLOCKED_PATH.match(parsed_asset.path or "/") or RE_API_BLOCKED_PATH.search(parsed_asset.path or "/"):
+        if _is_blocked_api_path(parsed_asset.path or "/"):
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "api_path_blocked"})
             continue
 
@@ -847,6 +940,7 @@ def fetch_snapshot(
                 timeout=timeout,
                 user_agent=user_agent,
                 allowed_origins=allowed_origins_set,
+                block_api_paths=True,
             )
         except LimitExceededError:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "max_bytes_exceeded"})
@@ -864,6 +958,12 @@ def fetch_snapshot(
             skipped.append({"url": resolved, "tag": tag_kind, "reason": f"fetch_error: {exc}"})
             warnings.append(f"Failed to download static asset {resolved}: {exc}")
             continue
+
+        # Dedup redirect targets that resolve to an already-fetched URL
+        if asset_final_url != resolved and asset_final_url in seen_asset_urls:
+            skipped.append({"url": resolved, "tag": tag_kind, "reason": "duplicate_redirect_target"})
+            continue
+        seen_asset_urls.add(asset_final_url)
 
         if _is_spa_html_fallback(ct, body):
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "spa_html_fallback"})
@@ -887,8 +987,13 @@ def fetch_snapshot(
             content_type=ct,
         )
         dest_path = out_dir / rel_path
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        dest_path.write_bytes(body)
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(body)
+        except OSError as exc:
+            skipped.append({"url": resolved, "tag": tag_kind, "reason": f"write_error: {exc}"})
+            warnings.append(f"Failed to write static asset {rel_path}: {exc}")
+            continue
 
         total_bytes += len(body)
         downloaded.append(
@@ -905,15 +1010,19 @@ def fetch_snapshot(
 
         # 3. Optional lazy-loaded Vite chunk discovery (__vite__mapDeps + hashed asset refs)
         #    Derives true Vite base from asset_final_url to handle slashless sub-paths (/panel),
-        #    deep SPA routes (/app/dashboard/overview), custom assetsDir, <base href>, and CDNs.
+        #    deep SPA routes (/app/dashboard/overview), base:'./', custom assetsDir, <base href>, and CDNs.
         if follow_chunks and rel_path.suffix.lower() in JS_CHUNK_EXTENSIONS:
             js_text = body.decode("utf-8", errors="replace")
             chunk_info = pl.extract_vite_chunk_refs_raw(js_text)
             for dep in chunk_info["map_deps"]:
-                dep_base = _resolve_vite_chunk_base(asset_final_url, dep, html_base_url)
+                dep_base = _resolve_vite_chunk_base(
+                    asset_final_url, dep, html_base_url, is_map_dep=True
+                )
                 queue.append((dep, "vite_map_dep", dep_base))
             for ref in chunk_info["raw_refs"]:
-                ref_base = _resolve_vite_chunk_base(asset_final_url, ref, html_base_url)
+                ref_base = _resolve_vite_chunk_base(
+                    asset_final_url, ref, html_base_url, is_map_dep=False
+                )
                 queue.append((ref, "vite_chunk_ref", ref_base))
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -986,8 +1095,12 @@ def format_fetch_terminal(meta: dict[str, Any]) -> str:
 
 
 def _default_out_dir(url: str) -> Path:
-    parsed = urllib.parse.urlsplit(url)
-    host = re.sub(r"[^A-Za-z0-9._-]+", "_", parsed.hostname or "snapshot").strip("_")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        raw_host = parsed.hostname or "snapshot"
+    except ValueError as exc:
+        raise ValueError(f"Invalid target URL '{url}': {exc}") from exc
+    host = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_host).strip("_")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return Path("snapshots") / f"{host or 'snapshot'}-{stamp}"
 
@@ -1103,6 +1216,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exit with code 2 if OPSEC risk score exceeds SCORE (0-100; requires --scan or --diff)",
     )
     parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 if risk score increased or new secrets/infra/source-map leaks appeared (requires --diff)",
+    )
+    parser.add_argument(
         "--exclude",
         action="append",
         default=[],
@@ -1136,12 +1254,20 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: --fail-above requires --scan or --diff.", file=sys.stderr)
             return 1
 
+    if args.fail_on_regression and not args.diff_old:
+        print("Error: --fail-on-regression requires --diff.", file=sys.stderr)
+        return 1
+
     if args.html_out and not (args.scan or args.diff_old):
         print("Error: --html requires --scan or --diff.", file=sys.stderr)
         return 1
 
     if args.sarif_out and not (args.scan or args.diff_old):
         print("Error: --sarif requires --scan or --diff.", file=sys.stderr)
+        return 1
+
+    if (args.exclude or getattr(args, "config_path", None)) and not (args.scan or args.diff_old):
+        print("Error: --exclude and --config require --scan or --diff.", file=sys.stderr)
         return 1
 
     cfg: dict[str, Any] = {}
@@ -1152,9 +1278,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-    out_dir = Path(args.out_dir) if args.out_dir else _default_out_dir(args.url)
-
     try:
+        out_dir = Path(args.out_dir) if args.out_dir else _default_out_dir(args.url)
         meta = fetch_snapshot(
             args.url,
             out_dir,
@@ -1175,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
         result = pl.scan_target(out_dir, exclude=args.exclude, config=cfg)
         if args.json_out != "-":
             print(format_fetch_terminal(meta))
-        pl._emit_outputs(
+        pl.emit_outputs(
             result, pl.format_scan_terminal, args.json_out, args.html_out, args.sarif_out
         )
         if args.fail_above is not None and result["risk"]["score"] > args.fail_above:
@@ -1192,13 +1317,15 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if args.json_out != "-":
             print(format_fetch_terminal(meta))
-        pl._emit_outputs(
+        pl.emit_outputs(
             result, pl.format_diff_terminal, args.json_out, args.html_out, args.sarif_out
         )
         if (
             args.fail_above is not None
             and result["risk"]["new_score"] > args.fail_above
         ):
+            return 2
+        if args.fail_on_regression and pl.has_diff_regression(result):
             return 2
         return 0
 

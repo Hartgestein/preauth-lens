@@ -104,6 +104,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exit with code 2 if the new build's OPSEC risk score exceeds SCORE (0-100)",
     )
     diff_p.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 if risk score increased or new secrets/infra/source-map leaks were introduced",
+    )
+    diff_p.add_argument(
         "--exclude",
         action="append",
         default=[],
@@ -120,7 +125,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _emit_outputs(
+def has_diff_regression(result: dict[str, Any]) -> bool:
+    """Return True if a semantic diff increased OPSEC risk or introduced new high-signal leaks."""
+    if result["risk"]["score_delta"] > 0:
+        return True
+    d = result["diff"]
+    if any(sec.get("severity") != "info" for sec in d["secrets"]["added"]):
+        return True
+    if d["source_maps"]["added"]:
+        return True
+    if any(d["infra_leaks"][k]["added"] for k in ("sql_db", "cli_ops", "internal_net")):
+        return True
+    return False
+
+
+def emit_outputs(
     result: dict[str, Any],
     formatter: Any,
     json_out: str | None,
@@ -154,6 +173,9 @@ def _emit_outputs(
         )
 
 
+_emit_outputs = emit_outputs
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -183,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        _emit_outputs(
+        emit_outputs(
             result, format_scan_terminal, args.json_out, args.html_out, args.sarif_out
         )
         if args.fail_above is not None and result["risk"]["score"] > args.fail_above:
@@ -202,13 +224,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        _emit_outputs(
+        emit_outputs(
             result, format_diff_terminal, args.json_out, args.html_out, args.sarif_out
         )
         if (
             args.fail_above is not None
             and result["risk"]["new_score"] > args.fail_above
         ):
+            return 2
+        if getattr(args, "fail_on_regression", False) and has_diff_regression(result):
             return 2
         return 0
 
