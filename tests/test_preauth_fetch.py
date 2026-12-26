@@ -455,7 +455,7 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                 )
 
     def test_v131_follow_chunks_subpath_custom_assets_dir_and_full_cdn_url(self) -> None:
-        self.assertEqual(pf.VERSION, "1.4.0")
+        self.assertEqual(pf.VERSION, "1.4.1")
         routes: dict[str, tuple[int, str, bytes]] = {
             "/panel/": (
                 200,

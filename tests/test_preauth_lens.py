@@ -522,8 +522,8 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.4.0")
-        self.assertEqual(pl.VERSION, "1.4.0")
+        self.assertEqual(meta["project"]["version"], "1.4.1")
+        self.assertEqual(pl.VERSION, "1.4.1")
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
@@ -1184,6 +1184,35 @@ class TestV140HardeningAndErgonomics(unittest.TestCase):
             "ROLE_ALT",
         ):
             self.assertFalse(hasattr(pl, dead), f"Dead constant still present: {dead}")
+
+    def test_v141_real_world_fp_cleanup_and_chunks_table_scroll(self) -> None:
+        js = (
+            'const avatars=["https://randomuser.me/api/portraits/men/24.jpg",'
+            '"/api/assets/logo.png","/api/v1/export.json"];\n'
+            'const recharts=new Set(["activeBar","activeDot","allowEscapeViewBox",'
+            '"axisLine","background","cursor","dot","label","margin","tickLine"]);\n'
+            'const fakerNets=["10.0.0.0","172.16.0.0","192.168.0.0","10.0.0.15"];\n'
+        )
+        apis = pl.extract_api_surface(js)
+        self.assertNotIn("/api/portraits/men/24.jpg", apis)
+        self.assertNotIn("/api/assets/logo.png", apis)
+        self.assertIn("/api/v1/export.json", apis)
+
+        self.assertEqual(pl.extract_feature_flags(js), [])
+
+        net = pl.extract_infra_leaks(js)["internal_net"]
+        self.assertEqual(net, ["10.0.0.15"])
+
+        # >10 scanned files must wrap Chunks table in .table-scroll
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for idx in range(12):
+                (tmp_dir / f"chunk{idx:02d}-11223344.js").write_text(
+                    f"export const c{idx}={idx};\n", encoding="utf-8"
+                )
+            scan_res = pl.scan_target(tmp_dir)
+            html_doc = pl.render_html_report(scan_res)
+            self.assertIn('<div class="table-scroll"><table><thead><tr><th>File</th>', html_doc)
 
 
 if __name__ == "__main__":

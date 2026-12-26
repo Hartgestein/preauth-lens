@@ -35,7 +35,7 @@ import zlib
 
 import preauth_lens as pl
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 DEFAULT_MAX_FILES = 20
 DEFAULT_MAX_FILES_CHUNKS = 60

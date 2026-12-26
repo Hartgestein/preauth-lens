@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 SCANNABLE_EXTENSIONS = {
     ".js",
@@ -133,6 +133,12 @@ RE_API_PATH = re.compile(
 RE_STATIC_FILE_EXT = re.compile(
     r"\.(?:js|mjs|cjs|jsx|tsx?|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|"
     r"mp4|mp3|webm|pdf|zip|gz|wasm|txt|xml|html?|json)$",
+    re.IGNORECASE,
+)
+
+RE_NON_API_MEDIA_EXT = re.compile(
+    r"\.(?:png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|"
+    r"mp4|mp3|webm|css|js|mjs|cjs|jsx|tsx?|map|wasm)$",
     re.IGNORECASE,
 )
 
@@ -436,6 +442,10 @@ FLAG_KEYWORDS = {
     "flags",
     "feature",
     "features",
+    "capability",
+    "capabilities",
+    "yetenek",
+    "yetenekler",
     "enable",
     "enabled",
     "disable",
@@ -873,6 +883,8 @@ def extract_api_surface(text: str) -> dict[str, Any]:
                     continue
         else:
             norm_path, q_params = _normalize_api_endpoint(val_path)
+            if RE_NON_API_MEDIA_EXT.search(norm_path):
+                continue
             methods = _infer_http_methods(text, match.start(), end_pos)
 
         entry = endpoints.setdefault(
@@ -1262,17 +1274,18 @@ def _looks_like_feature_flag_set(items: list[str]) -> bool:
     if (role_hits * 2) >= len(items):
         return False
 
+    flag_hits = 0
     for it in items:
         low = it.lower()
         if low.startswith(("ff_", "ff-", "feat_", "feat-", "flag_", "flag-", "vite_ff_")):
-            return True
-        if "-" in low or "_" in low:
+            flag_hits += 1
+        elif "-" in low or "_" in low:
             parts = [p for p in re.split(r"[-_.]", low) if p]
             if len(parts) >= 2 and any(p in FLAG_KEYWORDS for p in parts):
-                return True
-        elif re.match(r"^(?:enable|disable|allow|beta|canary)[A-Z]", it):
-            return True
-    return False
+                flag_hits += 1
+        elif _is_flag_bool_key(it):
+            flag_hits += 1
+    return flag_hits > 0 and (flag_hits * 2) >= len(items)
 
 
 def _is_flag_bool_key(key: str) -> bool:
@@ -1486,8 +1499,11 @@ def extract_infra_leaks(text: str) -> dict[str, list[str]]:
             candidate = m.group(0)
             if not is_valid_ipv4(candidate):
                 continue
-            # Filter 4-part package/app version numbers (e.g. version:"10.2.3.4", v 10.2.3.4)
+            # Filter RFC1918 subnet-base placeholders (e.g. Faker 10.0.0.0, 172.16.0.0, 192.168.0.0)
+            # and 4-part package/app version numbers (e.g. version:"10.2.3.4", v 10.2.3.4)
             if ":" not in candidate:
+                if candidate.endswith(".0.0"):
+                    continue
                 before_ip = text[max(0, m.start() - 32) : m.start()]
                 if RE_VERSION_CONTEXT_BEFORE.search(before_ip):
                     continue
@@ -4122,12 +4138,18 @@ def _render_scan_html(result: dict[str, Any]) -> str:
             f'<span class="grp-right"><span class="badge">{_esc(dep_count)}</span></span></summary>'
             f'<ul class="list-clean">{dep_items}</ul></details>'
         )
-    files_table = (
-        f"<table><thead><tr><th>File</th><th>Vite Chunk</th><th>Size</th><th>SHA-256</th></tr></thead>"
-        f"<tbody>{''.join(file_rows)}</tbody></table>"
-        if file_rows
-        else '<p class="empty-msg">No supported files scanned.</p>'
-    )
+    if file_rows:
+        raw_files_table = (
+            "<table><thead><tr><th>File</th><th>Vite Chunk</th><th>Size</th><th>SHA-256</th></tr></thead>"
+            f"<tbody>{''.join(file_rows)}</tbody></table>"
+        )
+        files_table = (
+            f'<div class="table-scroll">{raw_files_table}</div>'
+            if len(file_rows) > 10
+            else raw_files_table
+        )
+    else:
+        files_table = '<p class="empty-msg">No supported files scanned.</p>'
     sections.append(
         f'<section class="card" data-category="chunks">'
         f'<div class="card-head"><h2><span class="sec-idx">02</span> Vite Chunks &amp; File Hashes <span class="badge">{_esc(s["files_scanned"])}</span></h2>'
