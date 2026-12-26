@@ -17,6 +17,7 @@ venv/
 # Generated report artifacts at repo root or temporary outputs
 /*.html
 /*.json
+/*.sarif
 reports/
 
 # Keep synthetic test fixtures tracked

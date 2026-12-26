@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "preauth-lens"
-version = "1.4.1"
+dynamic = ["version"]
 description = "Offline SPA OPSEC auditor and noise-free semantic JS diff CLI."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -26,8 +26,14 @@ classifiers = [
 ]
 
 [project.scripts]
-preauth-lens = "preauth_lens:main"
+preauth-lens = "preauth_lens.cli:main"
 preauth-lens-fetch = "preauth_fetch:main"
 
 [tool.setuptools]
-py-modules = ["preauth_lens", "preauth_fetch"]
+py-modules = ["preauth_fetch"]
+
+[tool.setuptools.packages.find]
+include = ["preauth_lens*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "preauth_lens.__version__" }

@@ -51,8 +51,8 @@ class TestExtractorsUnit(unittest.TestCase):
         self.assertIsNone(pl.parse_vite_asset_name("api-client.js"))
         self.assertIsNone(pl.parse_vite_asset_name("ui-button.js"))
 
-    def test_bilingual_routes_rbac_and_cli_patterns(self) -> None:
-        # Both English SaaS and Turkish patterns must be captured cleanly
+    def test_custom_config_routes_rbac_and_cli_patterns(self) -> None:
+        # Global core stays clean; domain/locale-specific patterns work cleanly via --config
         js = (
             'const r=[{path:"/login"},{path:"/modules/reports"},{path:"/modul/raporlar"},'
             '{path:"/admin/panel"},{path:"/api/v1/users"},{path:"/assets/app-11223344.js"}];'
@@ -60,7 +60,18 @@ class TestExtractorsUnit(unittest.TestCase):
             'kurum:["rapor:oku"],okuyucu:["ozet:gor"]};'
             'const ops="./cli --rotate-key && ./cli --yenile";'
         )
-        routes = pl.extract_routes(js)
+        custom_cfg = {
+            "extra_internal_route_segments": ["modul"],
+            "extra_nav_prefixes": ["modul", "uygulamalar"],
+            "extra_cli_flags": ["--yenile"],
+        }
+        # Without custom config, core does NOT hardcode Turkish project-specific tokens
+        default_infra = pl.extract_infra_leaks(js)
+        self.assertIn("--rotate-key", default_infra["cli_ops"])
+        self.assertNotIn("--yenile", default_infra["cli_ops"])
+
+        # With custom config, locale/project-specific rules are captured
+        routes = pl.extract_routes(js, config=custom_cfg)
         self.assertEqual(
             routes["all"],
             ["/admin/panel", "/login", "/modul/raporlar", "/modules/reports"],
@@ -70,13 +81,13 @@ class TestExtractorsUnit(unittest.TestCase):
             ["/admin/panel", "/modul/raporlar", "/modules/reports"],
         )
 
-        rbac = pl.extract_rbac(js)
+        rbac = pl.extract_rbac(js, config=custom_cfg)
         self.assertEqual(
             rbac["roles"], ["kurum", "okuyucu", "superadmin", "tenant", "viewer"]
         )
         self.assertEqual(rbac["privileged_roles"], ["superadmin"])
 
-        infra = pl.extract_infra_leaks(js)
+        infra = pl.extract_infra_leaks(js, config=custom_cfg)
         self.assertIn("--rotate-key", infra["cli_ops"])
         self.assertIn("--yenile", infra["cli_ops"])
 
@@ -189,20 +200,23 @@ class TestDeploySummaryUnit(unittest.TestCase):
 
 class TestScanAndDiffIntegration(unittest.TestCase):
     def test_zero_network_imports_scope_boundary(self) -> None:
-        source = (PROJECT_ROOT / "preauth_lens.py").read_text(encoding="utf-8")
-        tree = ast.parse(source)
         forbidden = {"urllib", "http", "socket", "ssl", "requests", "httpx", "aiohttp"}
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name.split(".")[0])
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".")[0])
-        self.assertTrue(
-            imported.isdisjoint(forbidden),
-            f"Ag modulu import edilmis: {imported & forbidden}",
-        )
+        pkg_files = sorted((PROJECT_ROOT / "preauth_lens").rglob("*.py"))
+        self.assertGreaterEqual(len(pkg_files), 15)
+        for py_file in [PROJECT_ROOT / "preauth_lens.py", *pkg_files]:
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module.split(".")[0])
+            self.assertTrue(
+                imported.isdisjoint(forbidden),
+                f"Ag modulu import edilmis ({py_file.name}): {imported & forbidden}",
+            )
 
     def test_scan_v1_dist_findings_and_score(self) -> None:
         result = pl.scan_target(V1_DIST)
@@ -522,17 +536,24 @@ class TestCLIEndToEnd(unittest.TestCase):
 
         meta = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
         self.assertEqual(meta["project"]["name"], "preauth-lens")
-        self.assertEqual(meta["project"]["version"], "1.4.1")
-        self.assertEqual(pl.VERSION, "1.4.1")
+        self.assertEqual(meta["project"]["dynamic"], ["version"])
+        self.assertEqual(
+            meta["tool"]["setuptools"]["dynamic"]["version"]["attr"],
+            "preauth_lens.__version__",
+        )
+        self.assertEqual(pl.VERSION, pl.__version__)
         self.assertEqual(meta["project"]["dependencies"], [])
         self.assertEqual(
-            meta["project"]["scripts"]["preauth-lens"], "preauth_lens:main"
+            meta["project"]["scripts"]["preauth-lens"], "preauth_lens.cli:main"
         )
         self.assertEqual(
             meta["project"]["scripts"]["preauth-lens-fetch"], "preauth_fetch:main"
         )
         self.assertEqual(
-            meta["tool"]["setuptools"]["py-modules"], ["preauth_lens", "preauth_fetch"]
+            meta["tool"]["setuptools"]["py-modules"], ["preauth_fetch"]
+        )
+        self.assertIn(
+            "preauth_lens*", meta["tool"]["setuptools"]["packages"]["find"]["include"]
         )
 
         for script_name in ("preauth_lens.py", "preauth_fetch.py"):
@@ -668,7 +689,8 @@ class TestV110RealWorldUpgrades(unittest.TestCase):
             'client.get("/alerts/recent?limit=20");\n'
             'client.post(`/alerts/${e}/acknowledge`);\n'
             'fetch(`${API}/billing/invoices?year=${t}`,{method:"GET"});\n'
-            'const EP={rotate:"/keys/rotate"};\n'
+            'const EP={endpoint:"/keys/rotate"};\n'
+            'const NAV={about:"/en/about-us",privacy:"/legal/privacy-policy"};\n'
             'const noise=["/assets/logo.png","/images/hero.svg","/locales/en.json",'
             '"application/json","text/html","http://www.w3.org/2000/svg","/2024/01","//cdn.example/a/b"];\n'
         )
@@ -691,6 +713,8 @@ class TestV110RealWorldUpgrades(unittest.TestCase):
             "/2000/svg",
             "/2024/01",
             "//cdn.example/a/b",
+            "/en/about-us",
+            "/legal/privacy-policy",
         ):
             self.assertNotIn(bad, apis)
 
@@ -869,7 +893,7 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
             f'const c="{gh_tok}";\n'
             f'const d="{slack_tok}";\n'
             f'const e="{stripe_key}";\n'
-            f'const f="{pem_hdr}\\nMIIE...";\n'
+            f'const f="{pem_hdr}\\nMIIEvQIBADANBgkqhkiG9w0BAQEF";\n'
             f'const g={{sentry_dsn:"{sentry_dsn}"}};\n'
             'const p1={secret_key:"placeholder_change_me_in_prod"};\n'
             'const p2={apiKey:"your_api_key_here_example"};\n'
@@ -1097,7 +1121,8 @@ class TestV140HardeningAndErgonomics(unittest.TestCase):
         self.assertNotIn("/modul/analiz", apis)
         self.assertNotIn("/uygulamalar/raporlar", apis)
 
-        routes = pl.extract_routes(js)
+        custom_cfg = {"extra_nav_prefixes": ["modul", "uygulamalar"]}
+        routes = pl.extract_routes(js, config=custom_cfg)
         self.assertIn("/modul/analiz", routes["all"])
         self.assertIn("/uygulamalar/raporlar", routes["all"])
 
@@ -1213,6 +1238,221 @@ class TestV140HardeningAndErgonomics(unittest.TestCase):
             scan_res = pl.scan_target(tmp_dir)
             html_doc = pl.render_html_report(scan_res)
             self.assertIn('<div class="table-scroll"><table><thead><tr><th>File</th>', html_doc)
+
+
+class TestV150RealWorldCalibrationAndFixes(unittest.TestCase):
+    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "preauth_lens.py"), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    def test_clean_react_login_shell_scores_zero_low_risk(self) -> None:
+        """A clean real-world React/Vite login shell must NOT trigger false-positive High/Critical scores."""
+        clean_login_js = (
+            'const LINKS = { privacy: "/legal/privacy-policy", blog: "/blog/release-notes", '
+            'welcome: "/en/welcome", forgot: "/auth/forgot-password", xpath: "/html/body/div", rx: "/foo/bar" };\n'
+            'const uiProps = { enableDarkMode: true };\n'
+            'function isPem(pem){ return pem.includes("-----BEGIN PRIVATE KEY-----"); }\n'
+            'function pickKind(kind){ switch (kind) { case "tenant": case "owner": case "member": return 1; } }\n'
+            'const asn1Oid = "1.3.6.1.4.1.10.2.3.4";\n'
+            'const extStore = "chrome.storage.local";\n'
+            'const sentryComment = "//# sourceMappingURL=" + "";\n'
+            'const testBtnId = "btn_test_AbCdEfGhIjKlMnOpQr";\n'
+            'export async function login(body){ return fetch("/api/v1/auth/login", { method: "POST", body }); }\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "login_dist"
+            assets = dist / "assets"
+            assets.mkdir(parents=True)
+            (dist / "index.html").write_text(
+                '<!doctype html><html><body><script type="module" src="/assets/login-A1B2C3D4.js"></script></body></html>',
+                encoding="utf-8",
+            )
+            (assets / "login-A1B2C3D4.js").write_text(clean_login_js, encoding="utf-8")
+
+            res = pl.scan_target(dist)
+            self.assertEqual(res["risk"]["score"], 0, msg=json.dumps(res["risk"], indent=2))
+            self.assertEqual(res["risk"]["band"], "Low")
+            self.assertEqual(list(res["findings"]["api_endpoints"].keys()), ["/api/v1/auth/login"])
+            self.assertEqual(res["findings"]["rbac"]["roles"], [])
+            self.assertEqual(res["findings"]["feature_flags"], [])
+            self.assertEqual(res["findings"]["infra_leaks"]["internal_net"], [])
+            self.assertEqual(res["findings"]["source_maps"], [])
+            self.assertEqual(res["findings"]["secrets"], [])
+
+    def test_api_template_fn_axios_obj_multiconcat_and_origins(self) -> None:
+        js = (
+            "fetch(`/api/v1/users/${encodeURIComponent(id)}`);\n"
+            'axios({ method: "POST", url: "/api/v1/orders" });\n'
+            'fetch("/api/" + "v1/" + "users/export");\n'
+            'fetch("https://api-a.example.com/v1/items");\n'
+            'fetch("https://api-b.example.com/v1/items");\n'
+        )
+        apis = pl.extract_api_surface(js)
+        self.assertIn("/api/v1/users/{param}", apis)
+        self.assertIn("/api/v1/orders", apis)
+        self.assertEqual(apis["/api/v1/orders"]["methods"], ["POST"])
+        self.assertIn("/api/v1/users/export", apis)
+        self.assertEqual(
+            apis["/v1/items"]["origins"],
+            ["https://api-a.example.com", "https://api-b.example.com"],
+        )
+
+    def test_supabase_anon_jwt_under_apikey_stripe_test_and_multi_file_secrets(self) -> None:
+        supa_anon_jwt = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJhbm9uIn0."
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        )
+        stripe_test = "sk_test_" + "1234567890abcdef1234"
+        shared_secret = "plens_live_9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "a.js").write_text(
+                f'const cfg = {{ apiKey: "{supa_anon_jwt}" }};\n'
+                f'const s = "{shared_secret}";\n',
+                encoding="utf-8",
+            )
+            (tmp_dir / "b.js").write_text(
+                f'const dup = "{shared_secret}";\n',
+                encoding="utf-8",
+            )
+            (tmp_dir / "stripe_test.js").write_text(
+                f'const st = "{stripe_test}";\n',
+                encoding="utf-8",
+            )
+
+            res = pl.scan_target(tmp_dir)
+            by_kind = {s["kind"]: s for s in res["findings"]["secrets"]}
+            self.assertEqual(by_kind["public_client_key"]["severity"], "info")
+            self.assertEqual(by_kind["public_client_key"]["provider"], "supabase_anon_key")
+            self.assertEqual(by_kind["prefixed_token"]["sources"], ["a.js", "b.js"])
+            self.assertEqual(by_kind["stripe_key"]["severity"], "high")
+
+            # Isolated sk_test_ should NOT trigger the 75+ Critical floor
+            st_res = pl.scan_target(tmp_dir / "stripe_test.js")
+            self.assertFalse(st_res["risk"]["critical_secret_floor_applied"])
+            self.assertLess(st_res["risk"]["score"], 75)
+
+    def test_routes_jsx_nav_nested_rbac_enterprise_nested_flags_sql_and_ipv6(self) -> None:
+        js = (
+            '<Link to="/admin/panel" /><Navigate to="/internal/debug" />\n'
+            'const router = [{ path: "/app", children: [{ path: "secret-users" }] }];\n'
+            'const perms = { loan_officer: ["invoices.write", "CAN_APPROVE_LOANS"] };\n'
+            'const featureFlags = { beta: { enabled: true }, secretAdminMode: true };\n'
+            'ldClient.variation("new-billing-ui", false);\n'
+            'useFlag("canary-search");\n'
+            'const sql = "drop table users; grant all on audit_logs to guest";\n'
+            'const v6 = "http://[fd12:3456:789a::1]:8080/health";\n'
+        )
+        routes = pl.extract_routes(js)
+        self.assertIn("/admin/panel", routes["internal"])
+        self.assertIn("/internal/debug", routes["internal"])
+        self.assertIn("/secret-users", routes["all"])
+
+        rbac = pl.extract_rbac(js)
+        self.assertIn("loan_officer", rbac["roles"])
+        self.assertEqual(
+            rbac["permission_matrix"]["loan_officer"],
+            ["CAN_APPROVE_LOANS", "invoices.write"],
+        )
+
+        flags = pl.extract_feature_flags(js)
+        self.assertIn("beta", flags)
+        self.assertIn("secretAdminMode", flags)
+        self.assertNotIn("enabled", flags)
+        self.assertIn("new-billing-ui", flags)
+        self.assertIn("canary-search", flags)
+
+        infra = pl.extract_infra_leaks(js)
+        self.assertTrue(any("drop table users" in x.lower() for x in infra["sql_db"]))
+        self.assertTrue(any("fd12:3456:789a::1" in x for x in infra["internal_net"]))
+
+    def test_webpack_hash_runtime_json_csp_sha256_diff_nav_and_cli_config(self) -> None:
+        self.assertEqual(
+            pl.parse_vite_asset_name("main.a1b2c3d4.js"),
+            {"base": "main", "build_hash": "a1b2c3d4", "ext": "js"},
+        )
+        self.assertIsNone(pl.parse_vite_asset_name("vendor.chunk.js"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            v1 = tmp_dir / "v1"
+            v2 = tmp_dir / "v2"
+            v1.mkdir()
+            v2.mkdir()
+            (v1 / "app-11223344.js").write_text("export const a=1;\n", encoding="utf-8")
+            (v2 / "app-99887766.js").write_text("export const b=2;\n", encoding="utf-8")
+            (v2 / "config.json").write_text(
+                '{"apiUrl": "https://vault.corp.internal", "featureFlags": {"adminBeta": true}}',
+                encoding="utf-8",
+            )
+
+            scan_v2 = pl.scan_target(v2)
+            self.assertIn("https://vault.corp.internal", scan_v2["findings"]["infra_leaks"]["internal_net"])
+            self.assertIn("adminBeta", scan_v2["findings"]["feature_flags"])
+
+            # CSP must use script-src 'sha256-...' + form-action 'none' (no script-src 'unsafe-inline')
+            scan_html = pl.render_html_report(scan_v2)
+            self.assertIn("script-src 'sha256-", scan_html)
+            self.assertIn("form-action 'none'", scan_html)
+            self.assertNotIn("script-src 'unsafe-inline'", scan_html)
+
+            # Diff with chunk changes but 0 semantic changes: All Findings count must include chunks
+            diff_dir_a = tmp_dir / "da"
+            diff_dir_b = tmp_dir / "db"
+            diff_dir_a.mkdir()
+            diff_dir_b.mkdir()
+            (diff_dir_a / "a-11223344.js").write_text("export const x=1;\n", encoding="utf-8")
+            (diff_dir_b / "a-55667788.js").write_text("export const y=1;\n", encoding="utf-8")
+            diff_html = pl.render_html_report(pl.diff_targets(diff_dir_a, diff_dir_b))
+            self.assertIn('data-cat="all"><span>All Findings</span><span class="nav-count">1</span>', diff_html)
+
+            # CLI --config integration test
+            cfg_file = tmp_dir / "custom.json"
+            cfg_file.write_text(
+                json.dumps({"extra_cli_flags": ["--yenile"], "public_endpoints": ["/api/v1/custom-public"]}),
+                encoding="utf-8",
+            )
+            sample_js = tmp_dir / "sample.js"
+            sample_js.write_text(
+                'fetch("/api/v1/custom-public"); const c = "./tool --yenile";\n',
+                encoding="utf-8",
+            )
+            proc = self._run_cli("scan", str(sample_js), "--config", str(cfg_file), "--json", "-")
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertIn("--yenile", payload["findings"]["infra_leaks"]["cli_ops"])
+            self.assertEqual(payload["risk"]["breakdown"][0]["score"], 0)
+
+    def test_sarif_210_output_for_scan_and_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scan_sarif = Path(tmp) / "scan.sarif"
+            diff_sarif = Path(tmp) / "diff.sarif"
+
+            p_scan = self._run_cli("scan", str(V1_DIST), "--sarif", str(scan_sarif))
+            self.assertEqual(p_scan.returncode, 0, msg=p_scan.stderr)
+            s_doc = json.loads(scan_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(s_doc["version"], "2.1.0")
+            self.assertIn("sarif-schema-2.1.0", s_doc["$schema"])
+            run = s_doc["runs"][0]
+            self.assertEqual(run["tool"]["driver"]["name"], "preauth-lens")
+            self.assertEqual(run["tool"]["driver"]["version"], pl.VERSION)
+            rule_ids = {r["ruleId"] for r in run["results"]}
+            self.assertTrue({"PLENS001", "PLENS002", "PLENS003", "PLENS004", "PLENS005", "PLENS006", "PLENS007"}.issubset(rule_ids))
+
+            p_diff = self._run_cli("diff", str(V1_DIST), str(V2_DIST), "--sarif", str(diff_sarif))
+            self.assertEqual(p_diff.returncode, 0, msg=p_diff.stderr)
+            d_doc = json.loads(diff_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(d_doc["version"], "2.1.0")
+            d_msgs = [r["message"]["text"] for r in d_doc["runs"][0]["results"]]
+            self.assertTrue(any("/api/v1/billing/invoices" in m for m in d_msgs))
+            self.assertTrue(any("/api/admin/webhooks/{param}/test" in m for m in d_msgs))
 
 
 if __name__ == "__main__":

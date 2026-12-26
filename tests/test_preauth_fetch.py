@@ -455,7 +455,7 @@ class TestFetchCLIEndToEnd(unittest.TestCase):
                 )
 
     def test_v131_follow_chunks_subpath_custom_assets_dir_and_full_cdn_url(self) -> None:
-        self.assertEqual(pf.VERSION, "1.4.1")
+        self.assertEqual(pf.VERSION, pf.pl.VERSION)
         routes: dict[str, tuple[int, str, bytes]] = {
             "/panel/": (
                 200,
@@ -771,6 +771,165 @@ class TestV140FetcherHardening(unittest.TestCase):
                     follow_chunks=True,
                 )
                 self.assertEqual(meta_follow["limits"]["max_files"], 60)
+
+
+class TestV150FetcherSecurityAndEdgeCases(unittest.TestCase):
+    def test_max_requests_blocks_404_storm_bypass(self) -> None:
+        scripts = "".join(
+            f'<script src="/assets/missing-{i}.js"></script>' for i in range(40)
+        )
+        routes = {
+            "/": (
+                200,
+                "text/html; charset=utf-8",
+                f"<!doctype html><html><head>{scripts}</head><body></body></html>".encode("utf-8"),
+            ),
+        }
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "storm_snap"
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    max_files=5,
+                    max_requests=8,
+                )
+                self.assertEqual(meta["requests_made"], 8)
+                self.assertLessEqual(len(srv.requests_seen), 8)
+                reasons = [s["reason"] for s in meta["skipped"]]
+                self.assertIn("max_requests_reached", reasons)
+
+    def test_spa_html_fallback_extensionless_asset_collision_and_meta_reservation(self) -> None:
+        routes = {
+            "/": (
+                200,
+                "text/html; charset=utf-8",
+                (
+                    '<!doctype html><html><head>'
+                    '<script src="/assets/missing-chunk.js"></script>'
+                    '<script src="/bundle?v=123"></script>'
+                    '<script src="/assets.js"></script>'
+                    '<script src="/assets.js/nested.js"></script>'
+                    '<script src="/assets/app.js"></script>'
+                    '<script src="/snapshot-meta.json"></script>'
+                    '<script src="/app/api/v1/users"></script>'
+                    '<script type="module">import("./assets/lazy-A1B2C3D4.js");</script>'
+                    '</head><body></body></html>'
+                ).encode("utf-8"),
+            ),
+            # Nginx SPA fallback returning 200 OK text/html for missing JS
+            "/assets/missing-chunk.js": (
+                200,
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><body>Fallback SPA</body></html>",
+            ),
+            # Extensionless JS asset (MockServer matches clean_path without query)
+            "/bundle": (
+                200,
+                "application/javascript",
+                b'export const secretCall=()=>fetch("/api/v1/super-secret");',
+            ),
+            # Exact file/dir collision: /assets.js file AND /assets.js/nested.js child
+            "/assets.js": (
+                200,
+                "application/javascript",
+                b"export const rootAsset=1;",
+            ),
+            "/assets.js/nested.js": (
+                200,
+                "application/javascript",
+                b"export const nestedCollision=4;",
+            ),
+            "/assets/app.js": (
+                200,
+                "application/javascript",
+                b"export const nestedAsset=2;",
+            ),
+            # Attempting to collide with snapshot-meta.json
+            "/snapshot-meta.json": (
+                200,
+                "application/javascript",
+                b"export const tricked=3;",
+            ),
+            # Lazy chunk referenced from inline <script type="module">
+            "/assets/lazy-A1B2C3D4.js": (
+                200,
+                "application/javascript",
+                b'export const lazy=()=>fetch("/api/v1/from-inline");',
+            ),
+        }
+        with _MockSPAServer(routes) as srv:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "edge_snap"
+                out_dir.mkdir()
+                (out_dir / "stale.js").write_text("export const stale=1;", encoding="utf-8")
+
+                meta = pf.fetch_snapshot(
+                    f"{srv.base_url}/",
+                    out_dir,
+                    allow_private=True,
+                    follow_chunks=True,
+                )
+                # Non-empty output dir warning
+                self.assertTrue(any("not empty" in w for w in meta["warnings"]))
+
+                # SPA HTML fallback skipped & not saved
+                reasons = {s["url"]: s["reason"] for s in meta["skipped"]}
+                self.assertEqual(
+                    reasons[f"{srv.base_url}/assets/missing-chunk.js"],
+                    "spa_html_fallback",
+                )
+                self.assertFalse((out_dir / "assets" / "missing-chunk.js").exists())
+
+                # Sub-path /app/api/v1/users blocked
+                self.assertEqual(
+                    reasons[f"{srv.base_url}/app/api/v1/users"],
+                    "api_path_blocked",
+                )
+
+                # Extensionless /bundle?v=123 saved with .js and scanned cleanly
+                local_paths = {d["local_path"] for d in meta["downloaded"]}
+                self.assertIn("bundle.js", local_paths)
+                self.assertIn("assets/app.js", local_paths)
+                self.assertIn("assets/lazy-A1B2C3D4.js", local_paths)
+                # /snapshot-meta.json asset must be saved under a non-colliding path, preserving real metadata JSON
+                self.assertTrue(
+                    any(p.startswith("snapshot-meta-") and p.endswith(".json") for p in local_paths)
+                )
+                meta_disk = json.loads((out_dir / "snapshot-meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta_disk["tool"], "preauth-lens-fetch")
+
+                # Scanning the snapshot catches endpoints from both extensionless bundle and inline module chunk
+                scan_res = pf.pl.scan_target(out_dir)
+                self.assertIn("/api/v1/super-secret", scan_res["findings"]["api_endpoints"])
+                self.assertIn("/api/v1/from-inline", scan_res["findings"]["api_endpoints"])
+
+    def test_https_to_http_downgrade_redirect_is_blocked(self) -> None:
+        class _FakeResp:
+            status = 302
+            reason = "Found"
+            def getheader(self, name: str, default: str | None = None) -> str | None:
+                if name.lower() == "location":
+                    return "http://example.com/downgraded"
+                return default
+
+        class _FakeConn:
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(pf, "validate_url_ssrf", return_value=["93.184.216.34"]), mock.patch.object(
+            pf, "_open_pinned_request", return_value=(_FakeConn(), _FakeResp())
+        ):
+            with self.assertRaises(pf.SSRFBlockedError) as ctx:
+                pf._download_single_url(
+                    "https://example.com/",
+                    allow_private=False,
+                    max_bytes=1024,
+                    timeout=5.0,
+                    user_agent="test",
+                )
+            self.assertIn("downgrade", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":

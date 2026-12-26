@@ -35,7 +35,7 @@ import zlib
 
 import preauth_lens as pl
 
-VERSION = "1.4.1"
+VERSION = pl.VERSION
 
 DEFAULT_MAX_FILES = 20
 DEFAULT_MAX_FILES_CHUNKS = 60
@@ -58,7 +58,7 @@ WINDOWS_RESERVED_NAMES = {
     *(f"lpt{i}" for i in range(1, 10)),
 }
 
-RE_API_BLOCKED_PATH = re.compile(r"^/(?:api(?:/|$)|graphql(?:/|$))", re.IGNORECASE)
+RE_API_BLOCKED_PATH = re.compile(r"(?:^|/)(?:api|graphql)(?:/|$)", re.IGNORECASE)
 RE_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 
 
@@ -133,12 +133,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _StaticAssetHTMLParser(HTMLParser):
-    """Extract <base href> and static JS/CSS asset URLs from index.html."""
+    """Extract <base href>, static JS/CSS asset URLs, and inline <script> blocks from index.html."""
 
     def __init__(self) -> None:
         super().__init__()
         self.base_href: str | None = None
         self.assets: list[tuple[str, str]] = []
+        self.inline_scripts: list[str] = []
+        self._in_inline_script = False
+        self._script_buf: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -152,6 +155,9 @@ class _StaticAssetHTMLParser(HTMLParser):
             src = attr_map.get("src", "")
             if src:
                 self.assets.append((src, "script"))
+            else:
+                self._in_inline_script = True
+                self._script_buf = []
         elif tag_l == "link":
             rel_tokens = {tok.lower() for tok in attr_map.get("rel", "").split() if tok}
             href = attr_map.get("href", "")
@@ -167,6 +173,18 @@ class _StaticAssetHTMLParser(HTMLParser):
                     self.assets.append((href, "preload_script"))
                 elif as_val == "style":
                     self.assets.append((href, "preload_style"))
+
+    def handle_data(self, data: str) -> None:
+        if self._in_inline_script:
+            self._script_buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_inline_script:
+            body = "".join(self._script_buf).strip()
+            if body:
+                self.inline_scripts.append(body)
+            self._in_inline_script = False
+            self._script_buf = []
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -343,12 +361,26 @@ def _read_bounded_body(
     *,
     max_bytes: int,
     url: str,
+    conn: http.client.HTTPConnection | None = None,
+    deadline: float | None = None,
 ) -> bytes:
     """
-    Read an HTTP response body under a strict max_bytes budget.
+    Read an HTTP response body under a strict max_bytes budget and total request deadline.
     If the server ignores `Accept-Encoding: identity` and returns gzip, stream-decompress
     with a hard max_bytes output cap to prevent zip-bomb memory/disk exhaustion.
     """
+    def _enforce_deadline() -> None:
+        if deadline is None:
+            return
+        remaining_t = deadline - time.monotonic()
+        if remaining_t <= 0:
+            raise FetchError(f"Request exceeded total timeout deadline for {url}")
+        if conn is not None and conn.sock is not None:
+            try:
+                conn.sock.settimeout(remaining_t)
+            except OSError:
+                pass
+
     encoding_hdr = (resp.getheader("Content-Encoding") or "").strip().lower()
     encodings = [e.strip() for e in encoding_hdr.split(",") if e.strip()]
     is_gzip = len(encodings) == 1 and encodings[0] in ("gzip", "x-gzip")
@@ -370,7 +402,11 @@ def _read_bounded_body(
         chunks: list[bytes] = []
         received = 0
         while True:
-            chunk = resp.read(READ_CHUNK_SIZE)
+            _enforce_deadline()
+            try:
+                chunk = resp.read(READ_CHUNK_SIZE)
+            except (TimeoutError, socket.timeout) as exc:
+                raise FetchError(f"Request timed out while reading body for {url}") from exc
             if not chunk:
                 break
             received += len(chunk)
@@ -389,7 +425,11 @@ def _read_bounded_body(
     decompressed_total = 0
     try:
         while True:
-            chunk = resp.read(READ_CHUNK_SIZE)
+            _enforce_deadline()
+            try:
+                chunk = resp.read(READ_CHUNK_SIZE)
+            except (TimeoutError, socket.timeout) as exc:
+                raise FetchError(f"Request timed out while reading body for {url}") from exc
             if not chunk:
                 break
             compressed_received += len(chunk)
@@ -438,16 +478,29 @@ def _download_single_url(
     accept: str = "*/*",
 ) -> tuple[str, int, str, bytes]:
     """
-    Download one URL with per-hop origin allowlist + SSRF + IP-pinned connections
-    (no DNS rebinding TOCTOU, no HTTP_PROXY bypass, strict byte & gzip zip-bomb limit).
+    Download one URL with per-hop origin allowlist + SSRF + IP-pinned connections + HTTPS downgrade block
+    + total request deadline (no DNS rebinding TOCTOU, no HTTP_PROXY bypass, strict byte & gzip zip-bomb limit).
     Returns (final_url, status_code, content_type, body_bytes).
     """
     current_url = url
+    initial_scheme = urllib.parse.urlsplit(url).scheme.lower()
+    deadline = time.monotonic() + timeout
     effective_allowed: set[tuple[str, str, int]] | None = allowed_origins
     if effective_allowed is None and expected_origin is not None:
         effective_allowed = {expected_origin}
 
     for _hop in range(MAX_REDIRECTS + 1):
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            raise FetchError(f"Request timed out after {timeout}s for {current_url}")
+
+        # Block HTTPS -> HTTP protocol downgrade redirects
+        current_scheme = urllib.parse.urlsplit(current_url).scheme.lower()
+        if initial_scheme == "https" and current_scheme == "http":
+            raise SSRFBlockedError(
+                f"HTTPS-to-HTTP downgrade redirect blocked: {current_url}"
+            )
+
         # Enforce allowed origin BEFORE DNS resolution to prevent DNS leaks on disallowed redirects
         if effective_allowed is not None and _origin_of(current_url) not in effective_allowed:
             raise SSRFBlockedError(
@@ -464,7 +517,7 @@ def _download_single_url(
         }
 
         conn, resp = _open_pinned_request(
-            parsed, pinned_ips, timeout=timeout, headers=headers
+            parsed, pinned_ips, timeout=remaining_timeout, headers=headers
         )
         try:
             status = int(resp.status)
@@ -482,12 +535,50 @@ def _download_single_url(
                 raise FetchError(f"HTTP {status} ({resp.reason}) for {current_url}")
 
             content_type = resp.getheader("Content-Type", "") or ""
-            body = _read_bounded_body(resp, max_bytes=max_bytes, url=current_url)
+            body = _read_bounded_body(
+                resp,
+                max_bytes=max_bytes,
+                url=current_url,
+                conn=conn,
+                deadline=deadline,
+            )
             return current_url, status, content_type, body
         finally:
             conn.close()
 
     raise FetchError(f"Exceeded maximum redirects ({MAX_REDIRECTS}) starting at {url}")
+
+
+def _is_spa_html_fallback(content_type: str, body: bytes) -> bool:
+    """Detect Nginx/Vercel/CloudFront SPA fallback returning index.html (200 OK) for missing JS/CSS."""
+    ct_media = content_type.split(";", 1)[0].strip().lower()
+    if ct_media in ("text/html", "application/xhtml+xml"):
+        return True
+    if not ct_media or ct_media == "application/octet-stream":
+        head = body[:256].lstrip().lower()
+        if head.startswith((b"<!doctype html", b"<html")):
+            return True
+    return False
+
+
+def _infer_asset_ext(tag_kind: str, content_type: str) -> str:
+    ct_media = content_type.split(";", 1)[0].strip().lower()
+    if ct_media == "text/css" or tag_kind in ("stylesheet", "preload_style"):
+        return ".css"
+    if ct_media in ("application/json", "text/json"):
+        return ".json"
+    return ".js"
+
+
+def _has_file_dir_collision(rel_posix: str, used_paths: set[str]) -> bool:
+    """Return True if rel_posix equals, is a parent dir of, or is nested under an existing file path."""
+    if rel_posix in used_paths:
+        return True
+    prefix = rel_posix + "/"
+    for existing in used_paths:
+        if existing.startswith(prefix) or rel_posix.startswith(existing + "/"):
+            return True
+    return False
 
 
 def _sanitize_windows_reserved_segment(seg: str) -> str:
@@ -505,8 +596,9 @@ def _safe_local_relpath(
     used_paths: set[str],
     *,
     origin_subdir: str | None = None,
+    content_type: str = "",
 ) -> Path:
-    """Map an asset URL path safely to a relative path inside out_dir (no traversal or reserved names)."""
+    """Map an asset URL path safely to a relative path inside out_dir (no traversal, collision, or missing ext)."""
     parsed = urllib.parse.urlsplit(asset_url)
     decoded = urllib.parse.unquote(parsed.path)
     raw_segments = [seg for seg in decoded.split("/") if seg]
@@ -520,13 +612,17 @@ def _safe_local_relpath(
         if cleaned:
             safe_segments.append(_sanitize_windows_reserved_segment(cleaned))
 
-    default_ext = ".css" if tag_kind in ("stylesheet", "preload_style") else ".js"
+    default_ext = _infer_asset_ext(tag_kind, content_type)
     if not safe_segments:
         url_hash = _sha256_bytes(asset_url.encode("utf-8"))[:10]
         safe_segments = ["assets", f"asset-{url_hash}{default_ext}"]
     elif safe_segments == ["index.html"] and not origin_subdir:
         url_hash = _sha256_bytes(asset_url.encode("utf-8"))[:10]
         safe_segments = ["assets", f"index-{url_hash}{default_ext}"]
+
+    # Ensure extensionless assets (e.g. /bundle?v=123) get a scannable .js/.css extension
+    if not Path(safe_segments[-1]).suffix:
+        safe_segments[-1] = f"{safe_segments[-1]}{default_ext}"
 
     if origin_subdir:
         safe_origin_dir = _sanitize_windows_reserved_segment(
@@ -536,11 +632,16 @@ def _safe_local_relpath(
 
     rel_path = Path(*safe_segments)
     rel_posix = rel_path.as_posix()
-    if rel_posix in used_paths:
+    if _has_file_dir_collision(rel_posix, used_paths):
         url_hash = _sha256_bytes(asset_url.encode("utf-8"))[:8]
         stem = rel_path.stem or "asset"
         suffix = rel_path.suffix or default_ext
-        rel_path = rel_path.with_name(f"{stem}-{url_hash}{suffix}")
+        # If a parent path segment collides with an existing file (e.g. "assets" vs "assets/app.js"),
+        # relocate cleanly under a disambiguated parent directory.
+        candidate = rel_path.with_name(f"{stem}-{url_hash}{suffix}")
+        if _has_file_dir_collision(candidate.as_posix(), used_paths):
+            candidate = Path("_assets", f"{stem}-{url_hash}{suffix}")
+        rel_path = candidate
         rel_posix = rel_path.as_posix()
 
     resolved_root = out_dir.resolve()
@@ -590,6 +691,7 @@ def fetch_snapshot(
     allow_origins: list[str] | None = None,
     follow_chunks: bool = False,
     max_files: int | None = None,
+    max_requests: int | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     timeout: float = DEFAULT_TIMEOUT,
     user_agent: str = DEFAULT_USER_AGENT,
@@ -605,6 +707,13 @@ def fetch_snapshot(
     )
     if effective_max_files < 1:
         raise ValueError("--max-files must be >= 1")
+    effective_max_requests = (
+        max_requests
+        if max_requests is not None
+        else max(effective_max_files * 2, effective_max_files + 10)
+    )
+    if effective_max_requests < 1:
+        raise ValueError("--max-requests must be >= 1")
     if max_bytes < 1:
         raise ValueError("--max-bytes must be >= 1")
     if timeout <= 0:
@@ -614,6 +723,7 @@ def fetch_snapshot(
 
     started = time.perf_counter()
     clean_url = urllib.parse.urldefrag(url.strip()).url
+    requests_made = 1
 
     # 1. Fetch index.html (with per-hop SSRF + IP-pinned connections + zip-bomb-safe gzip)
     final_url, index_status, index_ct, index_bytes = _download_single_url(
@@ -629,6 +739,12 @@ def fetch_snapshot(
     origin_tuple = _origin_of(final_url)
     origin_str = _format_origin(origin_tuple)
     allowed_origins_set: set[tuple[str, str, int]] = {origin_tuple} | extra_allowed_origins
+
+    warnings: list[str] = []
+    if out_dir.exists() and any(out_dir.iterdir()):
+        warnings.append(
+            f"Output directory '{out_dir}' is not empty; pre-existing files may mix with this snapshot."
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     index_path = out_dir / "index.html"
@@ -646,8 +762,7 @@ def fetch_snapshot(
         }
     ]
     skipped: list[dict[str, str]] = []
-    warnings: list[str] = []
-    used_paths: set[str] = {"index.html"}
+    used_paths: set[str] = {"index.html", "snapshot-meta.json"}
     total_bytes = len(index_bytes)
 
     # 2. Seed BFS queue with static asset references from index.html (respecting <base href>)
@@ -662,8 +777,17 @@ def fetch_snapshot(
     queue: deque[tuple[str, str, str]] = deque(
         (raw_ref, tag_kind, html_base_url) for raw_ref, tag_kind in parser.assets
     )
+    if follow_chunks:
+        for inline_js in parser.inline_scripts:
+            chunk_info = pl.extract_vite_chunk_refs_raw(inline_js)
+            for dep in chunk_info["map_deps"]:
+                queue.append((dep, "inline_map_dep", html_base_url))
+            for ref in chunk_info["raw_refs"]:
+                queue.append((ref, "inline_chunk_ref", html_base_url))
+
     seen_asset_urls: set[str] = {final_url}
     warned_max_files = False
+    warned_max_requests = False
     warned_max_bytes = False
 
     while queue:
@@ -682,7 +806,7 @@ def fetch_snapshot(
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "cross_origin"})
             continue
 
-        if RE_API_BLOCKED_PATH.match(parsed_asset.path or "/"):
+        if RE_API_BLOCKED_PATH.match(parsed_asset.path or "/") or RE_API_BLOCKED_PATH.search(parsed_asset.path or "/"):
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "api_path_blocked"})
             continue
 
@@ -695,6 +819,15 @@ def fetch_snapshot(
                 warned_max_files = True
             continue
 
+        if requests_made >= effective_max_requests:
+            skipped.append({"url": resolved, "tag": tag_kind, "reason": "max_requests_reached"})
+            if not warned_max_requests:
+                warnings.append(
+                    f"Reached --max-requests limit ({effective_max_requests}); remaining requests were skipped."
+                )
+                warned_max_requests = True
+            continue
+
         remaining_bytes = max_bytes - total_bytes
         if remaining_bytes <= 0:
             skipped.append({"url": resolved, "tag": tag_kind, "reason": "max_bytes_exceeded"})
@@ -705,6 +838,7 @@ def fetch_snapshot(
                 warned_max_bytes = True
             continue
 
+        requests_made += 1
         try:
             asset_final_url, status, ct, body = _download_single_url(
                 resolved,
@@ -731,6 +865,13 @@ def fetch_snapshot(
             warnings.append(f"Failed to download static asset {resolved}: {exc}")
             continue
 
+        if _is_spa_html_fallback(ct, body):
+            skipped.append({"url": resolved, "tag": tag_kind, "reason": "spa_html_fallback"})
+            warnings.append(
+                f"Skipped SPA HTML fallback (Content-Type: {ct or 'unknown'}) for asset {resolved}"
+            )
+            continue
+
         asset_origin = _origin_of(asset_final_url)
         origin_subdir = None
         if asset_origin != origin_tuple:
@@ -743,6 +884,7 @@ def fetch_snapshot(
             out_dir,
             used_paths,
             origin_subdir=origin_subdir,
+            content_type=ct,
         )
         dest_path = out_dir / rel_path
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -790,9 +932,11 @@ def fetch_snapshot(
         "follow_chunks": follow_chunks,
         "limits": {
             "max_files": effective_max_files,
+            "max_requests": effective_max_requests,
             "max_bytes": max_bytes,
             "timeout": timeout,
         },
+        "requests_made": requests_made,
         "total_files": len(downloaded),
         "total_bytes": total_bytes,
         "downloaded": downloaded,
@@ -894,6 +1038,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Maximum total HTTP requests including 404/failed attempts (default: max(2*max_files, max_files+10))",
+    )
+    parser.add_argument(
         "--max-bytes",
         type=int,
         default=DEFAULT_MAX_BYTES,
@@ -940,6 +1091,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Write self-contained HTML report to PATH (requires --scan or --diff)",
     )
     parser.add_argument(
+        "--sarif",
+        dest="sarif_out",
+        metavar="PATH",
+        help="Write SARIF 2.1.0 report to PATH (requires --scan or --diff)",
+    )
+    parser.add_argument(
         "--fail-above",
         type=int,
         metavar="SCORE",
@@ -951,6 +1108,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="GLOB",
         help="Exclude files matching GLOB during --scan or --diff (repeatable)",
+    )
+    parser.add_argument(
+        "--config",
+        dest="config_path",
+        metavar="PATH",
+        help="Optional JSON config file for --scan or --diff",
     )
     return parser
 
@@ -977,6 +1140,18 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: --html requires --scan or --diff.", file=sys.stderr)
         return 1
 
+    if args.sarif_out and not (args.scan or args.diff_old):
+        print("Error: --sarif requires --scan or --diff.", file=sys.stderr)
+        return 1
+
+    cfg: dict[str, Any] = {}
+    if getattr(args, "config_path", None):
+        try:
+            cfg = pl.load_config(Path(args.config_path))
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
     out_dir = Path(args.out_dir) if args.out_dir else _default_out_dir(args.url)
 
     try:
@@ -987,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_origins=args.allow_origin,
             follow_chunks=args.follow_chunks,
             max_files=args.max_files,
+            max_requests=args.max_requests,
             max_bytes=args.max_bytes,
             timeout=args.timeout,
             user_agent=args.user_agent,
@@ -996,23 +1172,29 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.scan:
-        result = pl.scan_target(out_dir, exclude=args.exclude)
+        result = pl.scan_target(out_dir, exclude=args.exclude, config=cfg)
         if args.json_out != "-":
             print(format_fetch_terminal(meta))
-        pl._emit_outputs(result, pl.format_scan_terminal, args.json_out, args.html_out)
+        pl._emit_outputs(
+            result, pl.format_scan_terminal, args.json_out, args.html_out, args.sarif_out
+        )
         if args.fail_above is not None and result["risk"]["score"] > args.fail_above:
             return 2
         return 0
 
     if args.diff_old:
         try:
-            result = pl.diff_targets(Path(args.diff_old), out_dir, exclude=args.exclude)
+            result = pl.diff_targets(
+                Path(args.diff_old), out_dir, exclude=args.exclude, config=cfg
+            )
         except FileNotFoundError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         if args.json_out != "-":
             print(format_fetch_terminal(meta))
-        pl._emit_outputs(result, pl.format_diff_terminal, args.json_out, args.html_out)
+        pl._emit_outputs(
+            result, pl.format_diff_terminal, args.json_out, args.html_out, args.sarif_out
+        )
         if (
             args.fail_above is not None
             and result["risk"]["new_score"] > args.fail_above
