@@ -110,19 +110,3 @@ def extract_feature_flags(
                 flags.update(items)
 
     return sorted(flags)
-
-
-_JS_EXPR_KEYWORDS = {
-    "return",
-    "case",
-    "throw",
-    "typeof",
-    "void",
-    "yield",
-    "await",
-    "else",
-    "in",
-    "of",
-    "new",
-    "delete",
-}

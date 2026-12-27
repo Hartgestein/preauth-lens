@@ -49,9 +49,13 @@ def calculate_risk_score(
             "detail": api_detail,
         }
     )
-    if api_score > 0:
+    if api_score >= 16:
         recommendations.append(
-            "Split the minimal login shell from the main SPA bundle and gate authenticated assets behind Nginx auth_request or a session wall."
+            "Reduce pre-auth API surface by splitting the login shell from authenticated modules (using reverse-proxy auth_request for cookie/BFF apps or separate builds for stateless CDN SPAs)."
+        )
+    elif api_score > 0:
+        recommendations.append(
+            "Review non-public API endpoints exposed before login and keep internal/admin endpoints out of the unauthenticated bundle."
         )
 
     # 2. Privileged roles & RBAC map (max 20)

@@ -947,12 +947,16 @@ def _render_api_rows_html(items: list[tuple[str, dict[str, Any]]]) -> str:
             if meta["query_params"]
             else '<span class="muted">-</span>'
         )
+        origins = meta.get("origins") or []
+        orig_html = "".join(
+            f' <span class="badge">{_esc(orig)}</span>' for orig in origins
+        )
         srcs = meta.get("sources") or []
         src_text = ", ".join(srcs[:2]) + (f" (+{len(srcs) - 2})" if len(srcs) > 2 else "")
         src_cell = f'<span class="src-cell">{_esc(src_text)}</span>' if srcs else '<span class="muted">-</span>'
         rows.append(
             f'<tr class="finding-item"><td style="width:110px;">{methods}</td>'
-            f'<td><code>{_esc(ep)}</code></td>'
+            f'<td><code>{_esc(ep)}</code>{orig_html}</td>'
             f'<td style="width:160px;">{qparams}</td>'
             f'<td style="width:190px;">{src_cell}</td></tr>'
         )

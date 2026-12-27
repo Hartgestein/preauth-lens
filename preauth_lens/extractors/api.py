@@ -75,17 +75,31 @@ def _infer_http_methods(text: str, start: int, end: int) -> set[str]:
     if m_arg:
         methods.add(m_arg.group(1).upper())
 
-    # Look for method:"POST" before the URL inside the same config object: axios({ method: "POST", url: "/api/..." })
+    # Look for method:"POST" before the URL inside the same config object (single or multi-line):
+    # axios({ method: "PUT",\n url: "/api/v1/profile" })
     before_wide = text[max(0, start - 160) : start]
-    statement_before = re.split(r"[;\n]", before_wide)[-1]
+    statement_before = before_wide.rsplit(";", 1)[-1]
     if "{" in statement_before and re.search(r"\b(?:url|uri)\s*:\s*$", statement_before, re.IGNORECASE):
         obj_tail = statement_before.rsplit("{", 1)[-1]
         if "}" not in obj_tail:
             for m_prop in RE_HTTP_METHOD_PROP.finditer(obj_tail):
                 methods.add(m_prop.group(1).upper())
 
-    # Look for method:"POST" in the same statement/call (before next semicolon/newline)
-    statement_after = re.split(r"[;\n]", after, maxsplit=1)[0]
+    # Look for method:"POST" in the SAME call (stop at semicolon, newline, or closing ')' of enclosing call)
+    call_end = len(after)
+    paren_depth = 0
+    for idx, ch in enumerate(after):
+        if ch in (";", "\n"):
+            call_end = idx
+            break
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            if paren_depth == 0:
+                call_end = idx
+                break
+            paren_depth -= 1
+    statement_after = after[:call_end]
     for m_prop in RE_HTTP_METHOD_PROP.finditer(statement_after):
         methods.add(m_prop.group(1).upper())
 

@@ -182,6 +182,21 @@ def extract_rbac(
                             f"resource:{key_name}"
                         )
 
+    extra_perm_actions = {
+        str(a).lower() for a in cfg.get("extra_perm_actions", []) if a
+    }
+    eff_perm_actions = ENTERPRISE_PERM_ACTIONS | extra_perm_actions
+
+    def _is_valid_perm_action(act_part: str) -> bool:
+        if act_part == "*":
+            return True
+        low = act_part.lower()
+        if low in eff_perm_actions:
+            return True
+        # Support compound actions like read_own, write_all, delete.any
+        first_tok = re.split(r"[_.-]", low, maxsplit=1)[0]
+        return first_tok in eff_perm_actions
+
     def _is_enterprise_perm_token(item: str) -> bool:
         if item == "*":
             return True
@@ -191,12 +206,13 @@ def extract_rbac(
                 res_part.lower() not in NON_PERM_COLON_PREFIXES
                 and bool(re.match(r"^[a-zA-Z][a-zA-Z0-9_-]{1,24}$", res_part))
                 and bool(re.match(r"^[a-zA-Z0-9_*.-]{1,24}$", act_part))
+                and _is_valid_perm_action(act_part)
             )
         if "." in item and item.count(".") == 1:
             res_part, act_part = item.split(".", 1)
             return (
                 res_part.lower() not in NON_HOST_LOCAL_PREFIXES
-                and act_part.lower() in ENTERPRISE_PERM_ACTIONS
+                and _is_valid_perm_action(act_part)
                 and bool(re.match(r"^[a-zA-Z][a-zA-Z0-9_-]{1,24}$", res_part))
             )
         if item.startswith(("CAN_", "PERM_", "ALLOW_")) and re.match(

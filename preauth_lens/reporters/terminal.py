@@ -52,8 +52,9 @@ def format_scan_terminal(result: dict[str, Any]) -> str:
         for ep, meta in f["api_endpoints"].items():
             m_str = ",".join(meta["methods"]) if meta["methods"] else "-"
             q_str = f" ?{','.join(meta['query_params'])}" if meta["query_params"] else ""
+            o_str = f" @{','.join(meta['origins'])}" if meta.get("origins") else ""
             src_str = _fmt_sources_tag(meta.get("sources"))
-            lines.append(f"  - [{m_str:<10}] {ep}{q_str}{src_str}")
+            lines.append(f"  - [{m_str:<10}] {ep}{q_str}{o_str}{src_str}")
     else:
         lines.append("  (None detected)")
 
@@ -254,11 +255,13 @@ def format_diff_terminal(result: dict[str, Any]) -> str:
         for ep, meta in api["added"].items():
             m_str = ",".join(meta["methods"]) if meta["methods"] else "-"
             q_str = f" ?{','.join(meta['query_params'])}" if meta["query_params"] else ""
-            lines.append(f"  + [{m_str:<10}] {ep}{q_str}")
+            o_str = f" @{','.join(meta['origins'])}" if meta.get("origins") else ""
+            lines.append(f"  + [{m_str:<10}] {ep}{q_str}{o_str}")
         for ep, meta in api["removed"].items():
             m_str = ",".join(meta["methods"]) if meta["methods"] else "-"
             q_str = f" ?{','.join(meta['query_params'])}" if meta["query_params"] else ""
-            lines.append(f"  - [{m_str:<10}] {ep}{q_str}")
+            o_str = f" @{','.join(meta['origins'])}" if meta.get("origins") else ""
+            lines.append(f"  - [{m_str:<10}] {ep}{q_str}{o_str}")
         for ep, chg in api["changed"].items():
             parts: list[str] = []
             if chg["methods_added"]:
@@ -269,6 +272,10 @@ def format_diff_terminal(result: dict[str, Any]) -> str:
                 parts.append(f"+params:{','.join(chg['query_params_added'])}")
             if chg["query_params_removed"]:
                 parts.append(f"-params:{','.join(chg['query_params_removed'])}")
+            if chg.get("origins_added"):
+                parts.append(f"+origins:{','.join(chg['origins_added'])}")
+            if chg.get("origins_removed"):
+                parts.append(f"-origins:{','.join(chg['origins_removed'])}")
             lines.append(f"  ~ {ep} ({'; '.join(parts)})")
     else:
         lines.append("  (No changes)")
@@ -366,12 +373,14 @@ def format_diff_terminal(result: dict[str, Any]) -> str:
         for item in sm["removed"]:
             lines.append(f"  - [SourceMap:{item['kind']}] {item['file']} -> {item['source_map']}")
         for item in sec["added"]:
+            lbl = "PublicKey" if item.get("severity") == "info" else f"Secret:{item['kind']}"
             lines.append(
-                f"  + [Secret:{item['kind']}] {item['file']} preview={item['preview']} H={item['entropy']}"
+                f"  + [{lbl}] {item['file']} preview={item['preview']} H={item['entropy']}"
             )
         for item in sec["removed"]:
+            lbl = "PublicKey" if item.get("severity") == "info" else f"Secret:{item['kind']}"
             lines.append(
-                f"  - [Secret:{item['kind']}] {item['file']} preview={item['preview']} H={item['entropy']}"
+                f"  - [{lbl}] {item['file']} preview={item['preview']} H={item['entropy']}"
             )
     else:
         lines.append("  (No changes)")

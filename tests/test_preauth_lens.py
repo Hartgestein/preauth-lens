@@ -64,6 +64,7 @@ class TestExtractorsUnit(unittest.TestCase):
             "extra_internal_route_segments": ["modul"],
             "extra_nav_prefixes": ["modul", "uygulamalar"],
             "extra_cli_flags": ["--yenile"],
+            "extra_perm_actions": ["oku", "gor"],
         }
         # Without custom config, core does NOT hardcode Turkish project-specific tokens
         default_infra = pl.extract_infra_leaks(js)
@@ -879,13 +880,13 @@ class TestV130PrecisionUpgrades(unittest.TestCase):
 
     def test_secret_scanner_provider_patterns_and_placeholder_filtering(self) -> None:
         # Assemble synthetic provider tokens at runtime to avoid false triggers in static scanners
-        aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+        aws_key = "AKIA" + "9XK4MQ7VR2NL8PW3"
         gcp_key = "AIza" + "SyB9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS9A"
         gh_tok = "ghp_" + "9xK4mQ7vR2nL8pW3zT6yB5cF1hJ0dS8uN2mZ"
         slack_tok = "xoxb-" + "1234567890-9876543210-AbCdEfGhIjKlMnOp"
         stripe_key = "sk_live_" + "9xK4mQ7vR2nL8pW3zT6yB5cF"
         pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
-        sentry_dsn = "https://9xK4mQ7vR2nL8pW3@o12345.ingest.sentry.io/999"
+        sentry_dsn = "https://9xK4mQ7vR2nL8pW3:7zT6yB5cF1hJ0dS8@o12345.ingest.sentry.io/999"
 
         js = (
             f'const a="{aws_key}";\n'
@@ -1013,7 +1014,7 @@ class TestV140HardeningAndErgonomics(unittest.TestCase):
         )
 
     def test_critical_secret_floor_and_public_client_key_separation(self) -> None:
-        aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+        aws_key = "AKIA" + "9XK4MQ7VR2NL8PW3"
         pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----"
         pk_live = "pk_live_" + "9xK4mQ7vR2nL8pW3zT6yB5cF"
         pk_test = "pk_test_" + "8yL3nR6wS1mK7qV2aU5zC4dG"
@@ -1472,6 +1473,132 @@ class TestV150RealWorldCalibrationAndFixes(unittest.TestCase):
             )
             p_reg = self._run_cli("diff", str(v1), str(v2), "--fail-on-regression")
             self.assertEqual(p_reg.returncode, 2, msg=p_reg.stderr)
+
+
+class TestV152FinalHotfixes(unittest.TestCase):
+    def test_js_expr_keywords_no_nameerror_and_no_stale_patterns_version(self) -> None:
+        from preauth_lens import patterns
+
+        self.assertFalse(hasattr(patterns, "VERSION"))
+        self.assertIn(
+            "redis.internal",
+            pl.extract_infra_leaks('function f(){return "db@redis.internal"}')["internal_net"],
+        )
+        self.assertIn(
+            "fd12:3456:789a::1",
+            pl.extract_infra_leaks('function f(){return "fd12:3456:789a::1"}')["internal_net"],
+        )
+        self.assertEqual(
+            pl.extract_sourcemaps_and_secrets(
+                'function f(){return "foo //# sourceMappingURL=x.map"}', "a.js"
+            )["source_maps"],
+            [],
+        )
+
+    def test_sql_ui_fp_rbac_icons_fp_sentry_public_dsn_and_aws_example_filter(self) -> None:
+        ui_text = (
+            'const a="Click here to create user account";'
+            'const b="Drag and drop table columns to reorder";'
+            'const c="We will grant access on billing to your manager";'
+            'const d="Revoke access on workspace from inactive members";'
+            'const e="Please alter role permissions carefully";'
+        )
+        self.assertEqual(pl.extract_infra_leaks(ui_text)["sql_db"], [])
+        real_sql = 'const q="drop table users; grant all on audit_logs to guest";'
+        self.assertEqual(len(pl.extract_infra_leaks(real_sql)["sql_db"]), 2)
+
+        icons_metrics = (
+            'const icons = { sidebar: ["mdi:home", "mdi:settings", "fa:user"] };'
+            'const chart = { series: ["metric:cpu", "metric:mem"] };'
+        )
+        self.assertEqual(pl.extract_rbac(icons_metrics)["roles"], [])
+
+        pub_sentry_and_aws_ex = (
+            'const cfg = { sentry_dsn: "https://a1b2c3d4e5f6g7h8@o12345.ingest.sentry.io/99999" };\n'
+            'const docs = "AKIA" + "IOSFODNN7EXAMPLE";\n'
+            'const rawEx = "AKIAIOSFODNN7EXAMPLE";\n'
+        )
+        secs = pl.extract_sourcemaps_and_secrets(pub_sentry_and_aws_ex, "a.js")["secrets"]
+        self.assertEqual(len(secs), 1)
+        self.assertEqual(secs[0]["kind"], "public_client_key")
+        self.assertEqual(secs[0]["severity"], "info")
+        self.assertEqual(secs[0]["provider"], "sentry_public_dsn")
+
+    def test_api_special_chars_comma_isolation_multiline_axios_large_mapdeps_and_asset_names(self) -> None:
+        js = (
+            'fetch("/api/v1/users?fields=id,name");\n'
+            'fetch("/api/v1/@me/profile");\n'
+            'fetch("/api/v1/search?q=foo+bar");\n'
+            'const a = fetch("/api/v1/a"), b = fetch("/api/v1/b", { method: "DELETE" });\n'
+            'axios({\n  method: "PUT",\n  url: "/api/v1/profile"\n});\n'
+        )
+        apis = pl.extract_api_surface(js)
+        self.assertIn("/api/v1/users", apis)
+        self.assertIn("/api/v1/@me/profile", apis)
+        self.assertIn("/api/v1/search", apis)
+        self.assertEqual(apis["/api/v1/a"]["methods"], [])
+        self.assertEqual(apis["/api/v1/b"]["methods"], ["DELETE"])
+        self.assertEqual(apis["/api/v1/profile"]["methods"], ["PUT"])
+
+        # Large Vite __vite__mapDeps (> 4000 chars, 180 chunks)
+        deps_entries = [f'"assets/Chunk{i:03d}-A1B2C3{i:02d}.js"' for i in range(180)]
+        big_map = f"const __vite__mapDeps=(i,d=[{','.join(deps_entries)}])=>i;"
+        self.assertGreater(len(big_map), 5000)
+        self.assertEqual(len(pl.extract_vite_chunks(big_map)["map_deps"]), 180)
+
+        # Asset name parsing: reject PascalCase words, accept CRA .chunk.js
+        self.assertIsNone(pl.parse_vite_asset_name("Admin-Dashboard.js"))
+        self.assertIsNone(pl.parse_vite_asset_name("User-Settings.js"))
+        self.assertEqual(
+            pl.parse_vite_asset_name("main.a1b2c3d4.chunk.js"),
+            {"base": "main", "build_hash": "a1b2c3d4", "ext": "js"},
+        )
+
+    def test_sarif_public_config_diff_posix_uri_and_origins_in_diff_and_reporters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            v1 = tmp_dir / "v1"
+            v2 = tmp_dir / "v2"
+            (v1 / "assets").mkdir(parents=True)
+            (v2 / "assets").mkdir(parents=True)
+
+            (v1 / "assets" / "app-11223344.js").write_text(
+                'fetch("https://api.prod.example.com/v1/items");\n', encoding="utf-8"
+            )
+            (v2 / "assets" / "app-55667788.js").write_text(
+                'fetch("https://api.staging.example.com/v1/items");\n'
+                'fetch("/api/v1/custom-public");\n'
+                'const h = "https://vault.corp.internal";\n',
+                encoding="utf-8",
+            )
+
+            cfg = {"public_endpoints": ["/api/v1/custom-public"]}
+            scan_v2 = pl.scan_target(v2, config=cfg)
+            sarif_scan = pl.render_sarif_report(scan_v2)
+            scan_msgs = [r["message"]["text"] for r in sarif_scan["runs"][0]["results"]]
+            self.assertFalse(any("/api/v1/custom-public" in m for m in scan_msgs))
+
+            # Origins visible in terminal & HTML
+            self.assertIn("https://api.staging.example.com", pl.format_scan_terminal(scan_v2))
+            self.assertIn("https://api.staging.example.com", pl.render_html_report(scan_v2))
+
+            # Diff tracks origin change + diff SARIF uses real POSIX file URI (not directory or backslash)
+            diff_res = pl.diff_targets(v1, v2, config=cfg)
+            self.assertIn("/v1/items", diff_res["diff"]["api_endpoints"]["changed"])
+            self.assertEqual(
+                diff_res["diff"]["api_endpoints"]["changed"]["/v1/items"]["origins_added"],
+                ["https://api.staging.example.com"],
+            )
+            self.assertIn("+origins:https://api.staging.example.com", pl.format_diff_terminal(diff_res))
+
+            sarif_diff = pl.render_sarif_report(diff_res)
+            uris = [
+                r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                for r in sarif_diff["runs"][0]["results"]
+            ]
+            self.assertIn("assets/app-55667788.js", uris)
+            for uri in uris:
+                self.assertNotIn("\\", uri)
 
 
 if __name__ == "__main__":

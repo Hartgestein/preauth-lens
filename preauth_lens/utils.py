@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -92,21 +93,23 @@ def _iter_simple_quoted(body: str) -> list[str]:
 
 def parse_vite_asset_name(filename: str) -> dict[str, str] | None:
     """
-    Parse Vite/Rollup (hyphenated) and Webpack/Next.js (dotted) hashed asset filenames,
-    prioritizing Rollup/Vite's 8-char base64url content hash (e.g. 'Alerts-Cc3G-jA-.js',
-    'Panel-Ce-S_Yqq.js') and supporting dotted Webpack hashes (e.g. 'main.a1b2c3d4.js').
+    Parse Vite/Rollup (hyphenated) and Webpack/CRA/Next.js (dotted, including .chunk.js)
+    hashed asset filenames without misclassifying PascalCase words like Admin-Dashboard.js.
     """
     for pattern in (RE_VITE_ASSET_HASH8, RE_VITE_ASSET_HASH_FALLBACK, RE_WEBPACK_ASSET_HASH):
         match = pattern.match(filename)
         if not match:
             continue
         build_hash = match.group("hash")
-        # Avoid misclassifying plain kebab-case words (e.g. api-client.js) or ".chunk.js"
+        # Avoid misclassifying plain kebab-case words (api-client.js), ".chunk.js",
+        # or Title/PascalCase English words (Admin-Dashboard.js, User-Settings.js)
         if pattern is RE_WEBPACK_ASSET_HASH:
             if not any(ch.isdigit() for ch in build_hash):
                 continue
         else:
             if not any(ch.isdigit() or ch.isupper() for ch in build_hash):
+                continue
+            if re.match(r"^[A-Z][a-z]+$", build_hash):
                 continue
         return {
             "base": match.group("base"),
@@ -304,6 +307,23 @@ def _find_enclosing_brackets(text: str, start: int, end: int, radius: int = 240)
     if r_idx == -1:
         return None
     return l_idx, r_idx
+
+
+_JS_EXPR_KEYWORDS = {
+    "return",
+    "case",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+    "await",
+    "else",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "default",
+}
 
 
 def _find_matching_template_expr_start(text: str, close_brace_idx: int, limit: int = 80) -> int:

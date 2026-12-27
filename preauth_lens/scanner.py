@@ -249,6 +249,7 @@ def scan_target(
         "mode": "scan",
         "target": str(target_path),
         "excluded_patterns": exclude_patterns,
+        "config_public_endpoints": [str(p) for p in cfg.get("public_endpoints", []) if p],
         "elapsed_ms": elapsed_ms,
         "warnings": warnings,
         "summary": {

@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
-from ..patterns import RE_ASSET_EXT_QUOTE, RE_VITE_MAP_DEPS
-from ..utils import _iter_simple_quoted, parse_vite_asset_name
+from ..patterns import RE_ASSET_EXT_QUOTE, RE_VITE_MAP_DEPS_START
+from ..utils import _extract_balanced_bracket_body, _iter_simple_quoted, parse_vite_asset_name
 
 def extract_vite_chunk_refs_raw(text: str) -> dict[str, list[str]]:
     """
     Extract raw (un-rewritten) __vite__mapDeps entries and hashed JS/CSS references,
     preserving leading './', '../', custom assetsDir, and full URLs for accurate urljoin resolution.
+    Supports large Vite bundles with 150+ lazy chunks via balanced-bracket extraction.
     """
     map_deps: set[str] = set()
     raw_refs: set[str] = set()
 
-    for m in RE_VITE_MAP_DEPS.finditer(text):
-        body = m.group(1)
-        for val in _iter_simple_quoted(body):
-            cleaned = val.strip()
-            if cleaned:
-                map_deps.add(cleaned)
+    if "__vite__mapDeps" in text:
+        for m in RE_VITE_MAP_DEPS_START.finditer(text):
+            body = _extract_balanced_bracket_body(text, m.end() - 1, "[", "]", max_len=65_536)
+            if not body:
+                continue
+            for val in _iter_simple_quoted(body):
+                cleaned = val.strip()
+                if cleaned:
+                    map_deps.add(cleaned)
 
     for m in RE_ASSET_EXT_QUOTE.finditer(text):
         quote_ch = text[m.end()]

@@ -7,8 +7,6 @@ import re
 JS_EXTENSIONS = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
 CSS_EXTENSIONS = {".css"}
 
-VERSION = "1.5.0"
-
 SCANNABLE_EXTENSIONS = {
     ".js",
     ".mjs",
@@ -104,8 +102,10 @@ RE_VITE_ASSET_HASH_FALLBACK = re.compile(
 )
 
 RE_WEBPACK_ASSET_HASH = re.compile(
-    r"^(?P<base>.+)\.(?P<hash>[0-9a-fA-F]{8,20}|[A-Za-z0-9_-]{8,16})\.(?P<ext>js|mjs|css)$"
+    r"^(?P<base>.+)\.(?P<hash>[0-9a-fA-F]{8,20}|[A-Za-z0-9_-]{8,16})(?:\.chunk)?\.(?P<ext>js|mjs|css)$"
 )
+
+RE_VITE_MAP_DEPS_START = re.compile(r"__vite__mapDeps[\s\S]{0,160}?\[")
 
 RE_VITE_MAP_DEPS = re.compile(
     r"__vite__mapDeps[\s\S]{0,160}?\[([^\[\]]{1,4000})\]"
@@ -120,7 +120,7 @@ RE_SIMPLE_QUOTED = re.compile(
 RE_TEMPLATE_EXPR = re.compile(r"\$\{[^}\n\r]{1,128}\}")
 
 _TPL_INTERP = r"\$\{[^}\n\r]{1,128}\}"
-_API_SEG_CH = r"[A-Za-z0-9_./:?&=%~-]"
+_API_SEG_CH = r"[A-Za-z0-9_./:?&=%~,@+-]"
 _API_BODY = (
     rf"(?:https?://[^/?#\s\"'`<>]+|{_TPL_INTERP})?"
     rf"/(?:{_TPL_INTERP}|{_API_SEG_CH}){{1,256}}"
@@ -352,6 +352,42 @@ NON_PERM_COLON_PREFIXES = {
     "active",
     "before",
     "after",
+    "mdi",
+    "fa",
+    "fas",
+    "far",
+    "fab",
+    "lucide",
+    "heroicons",
+    "tabler",
+    "ph",
+    "ri",
+    "bi",
+    "bx",
+    "ic",
+    "uil",
+    "carbon",
+    "ion",
+    "metric",
+    "metrics",
+    "stat",
+    "stats",
+    "i18n",
+    "common",
+    "nav",
+    "menu",
+    "label",
+    "labels",
+    "error",
+    "errors",
+    "validation",
+    "toast",
+    "modal",
+    "page",
+    "pages",
+    "title",
+    "btn",
+    "button",
 }
 
 NON_ROLE_MAP_KEYS = {
@@ -507,12 +543,18 @@ FLAG_KEYWORDS = {
 HTTP_METHOD_TOKENS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 
 RE_SQL_LEAK = re.compile(
-    r"""\b(?:REVOKE\s+(?:ALL|[A-Z_, ]{2,40})\s+ON\s+[A-Za-z0-9_.]+(?:\s+FROM\s+[A-Za-z0-9_.]+)?"""
-    r"""|GRANT\s+(?:ALL|[A-Z_, ]{2,40})\s+ON\s+[A-Za-z0-9_.]+(?:\s+TO\s+[A-Za-z0-9_.]+)?"""
-    r"""|DROP\s+TABLE\s+[A-Za-z0-9_.]+"""
+    r"""\b(?:"""
+    r"""REVOKE\s+(?:ALL|SELECT|INSERT|UPDATE|DELETE|USAGE|EXECUTE|CREATE|PRIVILEGES|[A-Z_, ]{2,40})\s+ON\s+[A-Za-z0-9_.]+(?:\s+FROM\s+[A-Za-z0-9_.]+)?"""
+    r"""|GRANT\s+(?:ALL|SELECT|INSERT|UPDATE|DELETE|USAGE|EXECUTE|CREATE|PRIVILEGES|[A-Z_, ]{2,40})\s+ON\s+[A-Za-z0-9_.]+(?:\s+TO\s+[A-Za-z0-9_.]+)?"""
+    r"""|DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?[A-Za-z0-9_.]+"""
     r"""|ALTER\s+ROLE\s+[A-Za-z0-9_.]+"""
-    r"""|CREATE\s+USER\s+[A-Za-z0-9_.]+)""",
-    re.IGNORECASE,
+    r"""|CREATE\s+USER\s+[A-Za-z0-9_.]+"""
+    r"""|(?:(?i:revoke)\s+(?i:all|select|insert|update|delete|usage|execute|privileges)\s+(?i:on)\s+[A-Za-z0-9_.]+\s+(?i:from)\s+[A-Za-z0-9_.]+)"""
+    r"""|(?:(?i:grant)\s+(?i:all|select|insert|update|delete|usage|execute|privileges)\s+(?i:on)\s+[A-Za-z0-9_.]+\s+(?i:to)\s+[A-Za-z0-9_.]+)"""
+    r"""|(?:(?i:drop\s+table)\s+(?:(?i:if\s+exists)\s+[A-Za-z0-9_.]+|[A-Za-z0-9_.]+\s*;))"""
+    r"""|(?:(?i:alter\s+role)\s+[A-Za-z0-9_.]+\s+(?i:with|set|rename)\b)"""
+    r"""|(?:(?i:create\s+user)\s+(?:(?i:if\s+not\s+exists)\s+)?[A-Za-z0-9_.]+\s+(?i:with|identified)\b)"""
+    r""")"""
 )
 
 RE_VERSION_CONTEXT_BEFORE = re.compile(
@@ -574,7 +616,7 @@ RE_INTERNAL_URI = re.compile(
 )
 
 RE_SOURCEMAP_URL = re.compile(
-    r"""(?://#|/\*#)\s*sourceMappingURL\s*=\s*([^\s*]+)"""
+    r"""(?://#|/\*#)\s*sourceMappingURL\s*=\s*([^\s*"'`]+)"""
 )
 
 RE_NAMED_SECRET = re.compile(

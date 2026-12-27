@@ -128,7 +128,7 @@ preauth-lens-fetch http://127.0.0.1:4173 --allow-private --follow-chunks --out .
 
 ```text
 ========================================================================
-preauth-lens v1.5.1 | SPA OPSEC Audit Report
+preauth-lens v1.5.2 | SPA OPSEC Audit Report
 ========================================================================
 Target      : tests\fixtures\v1_dist
 Scanned     : 4 file(s) (5.9 ms)
@@ -146,7 +146,7 @@ OPSEC Score : 91/100  [Critical (Pre-Auth OPSEC)]
 
 ```text
 ========================================================================
-preauth-lens v1.5.1 | Semantic JS Diff Report
+preauth-lens v1.5.2 | Semantic JS Diff Report
 ========================================================================
 Old            : tests\fixtures\v1_dist
 New            : tests\fixtures\v2_dist

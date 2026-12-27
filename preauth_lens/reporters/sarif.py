@@ -77,7 +77,7 @@ def _make_result(
     uri: str,
     key_value: str,
 ) -> dict[str, Any]:
-    clean_uri = uri or "index.html"
+    clean_uri = (uri or "index.html").replace("\\", "/")
     return {
         "ruleId": rule_id,
         "level": level,
@@ -97,19 +97,22 @@ def _make_result(
 
 def _scan_to_sarif_results(result: dict[str, Any]) -> list[dict[str, Any]]:
     findings = result["findings"]
+    extra_public = result.get("config_public_endpoints") or []
     out: list[dict[str, Any]] = []
 
     # 1. Protected pre-auth API endpoints
     for ep, meta in findings["api_endpoints"].items():
-        if _is_public_preauth_endpoint(ep):
+        if _is_public_preauth_endpoint(ep, extra_public):
             continue
-        uri = (meta.get("sources") or ["bundle"])[0]
+        uri = (meta.get("sources") or ["index.html"])[0]
         methods = ",".join(meta.get("methods") or []) or "ANY"
+        origins = meta.get("origins") or []
+        orig_note = f" (origins: {', '.join(origins)})" if origins else ""
         out.append(
             _make_result(
                 "PLENS001",
                 "warning",
-                f"Protected pre-auth API endpoint exposed: [{methods}] {ep}",
+                f"Protected pre-auth API endpoint exposed: [{methods}] {ep}{orig_note}",
                 uri,
                 ep,
             )
@@ -213,20 +216,25 @@ def _scan_to_sarif_results(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _diff_to_sarif_results(result: dict[str, Any]) -> list[dict[str, Any]]:
-    """Emit SARIF results for newly introduced findings in a semantic diff."""
+    """Emit SARIF results for newly introduced findings in a semantic diff using actual file POSIX URIs."""
     d = result["diff"]
+    extra_public = result.get("config_public_endpoints") or []
+    added_srcs = d.get("added_sources") or {}
+    fallback_uri = "index.html"
     out: list[dict[str, Any]] = []
 
     for ep, meta in d["api_endpoints"]["added"].items():
-        if _is_public_preauth_endpoint(ep):
+        if _is_public_preauth_endpoint(ep, extra_public):
             continue
-        uri = (meta.get("sources") or [result["new_target"]])[0]
+        uri = (meta.get("sources") or [fallback_uri])[0]
         methods = ",".join(meta.get("methods") or []) or "ANY"
+        origins = meta.get("origins") or []
+        orig_note = f" (origins: {', '.join(origins)})" if origins else ""
         out.append(
             _make_result(
                 "PLENS001",
                 "warning",
-                f"New protected pre-auth API endpoint introduced: [{methods}] {ep}",
+                f"New protected pre-auth API endpoint introduced: [{methods}] {ep}{orig_note}",
                 uri,
                 ep,
             )
@@ -234,52 +242,56 @@ def _diff_to_sarif_results(result: dict[str, Any]) -> list[dict[str, Any]]:
 
     for role in d["rbac"]["roles_added"]:
         lvl = "error" if role in d["rbac"]["privileged_roles_added"] else "warning"
+        uri = ((added_srcs.get("rbac") or {}).get(role) or [fallback_uri])[0]
         out.append(
             _make_result(
                 "PLENS002",
                 lvl,
                 f"New RBAC role introduced pre-auth: '{role}'",
-                result["new_target"],
+                uri,
                 role,
             )
         )
 
     for route in d["routes"]["internal_added"]:
+        uri = ((added_srcs.get("routes") or {}).get(route) or [fallback_uri])[0]
         out.append(
             _make_result(
                 "PLENS003",
                 "warning",
                 f"New internal/privileged route introduced pre-auth: {route}",
-                result["new_target"],
+                uri,
                 route,
             )
         )
 
     for flag in d["feature_flags"]["added"]:
+        uri = ((added_srcs.get("feature_flags") or {}).get(flag) or [fallback_uri])[0]
         out.append(
             _make_result(
                 "PLENS004",
                 "note",
                 f"New feature flag introduced pre-auth: {flag}",
-                result["new_target"],
+                uri,
                 flag,
             )
         )
 
     for label, bucket in (("SQL/DB", "sql_db"), ("CLI/Ops", "cli_ops"), ("Internal Net", "internal_net")):
         for item in d["infra_leaks"][bucket]["added"]:
+            uri = ((added_srcs.get("infra_leaks") or {}).get(item) or [fallback_uri])[0]
             out.append(
                 _make_result(
                     "PLENS005",
                     "error",
                     f"New internal {label} leak introduced: {item}",
-                    result["new_target"],
+                    uri,
                     f"{bucket}:{item}",
                 )
             )
 
     for sm in d["source_maps"]["added"]:
-        uri = sm.get("file") or result["new_target"]
+        uri = sm.get("file") or fallback_uri
         out.append(
             _make_result(
                 "PLENS006",
@@ -293,7 +305,7 @@ def _diff_to_sarif_results(result: dict[str, Any]) -> list[dict[str, Any]]:
     for sec in d["secrets"]["added"]:
         if sec.get("severity") == "info":
             continue
-        uri = sec.get("file") or result["new_target"]
+        uri = sec.get("file") or fallback_uri
         out.append(
             _make_result(
                 "PLENS007",

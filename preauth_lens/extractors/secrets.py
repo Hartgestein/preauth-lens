@@ -103,7 +103,13 @@ def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[d
             if not (key_name and "dsn" in key_name.lower() and "@" in raw_val):
                 return
         ent = round(shannon_entropy(raw_val), 2)
-        if kind not in structured_kinds:
+        if kind in structured_kinds:
+            if kind != "public_client_key" and any(
+                tok in raw_val.lower()
+                for tok in ("example", "placeholder", "dummy", "changeme", "change_me", "replace_me")
+            ):
+                return
+        else:
             if _is_placeholder_secret(raw_val):
                 return
             min_ent = 4.0 if kind == "named_secret" else 3.8
@@ -240,6 +246,20 @@ def extract_sourcemaps_and_secrets(text: str, rel_path: str) -> dict[str, list[d
                     severity="info",
                     provider="supabase_anon_key",
                 )
+            elif "dsn" in k_low and raw_val.startswith(("http://", "https://")) and "@" in raw_val:
+                # Modern Sentry DSN (https://<pub>@host/proj) is an intentionally public client key;
+                # only legacy DSNs containing a secret key (https://<pub>:<secret>@host/proj) are high.
+                userinfo = raw_val.split("://", 1)[1].split("@", 1)[0]
+                if ":" not in userinfo:
+                    _record_secret(
+                        "public_client_key",
+                        raw_val,
+                        key_name=k_name,
+                        severity="info",
+                        provider="sentry_public_dsn",
+                    )
+                else:
+                    _record_secret("named_secret", raw_val, key_name=k_name)
             else:
                 _record_secret("named_secret", raw_val, key_name=k_name)
 

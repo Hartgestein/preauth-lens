@@ -333,14 +333,26 @@ def diff_targets(
         q_diff = _diff_sorted_lists(
             old_apis[ep]["query_params"], new_apis[ep]["query_params"]
         )
+        o_diff = _diff_sorted_lists(
+            old_apis[ep].get("origins", []), new_apis[ep].get("origins", [])
+        )
         if any(
-            (m_diff["added"], m_diff["removed"], q_diff["added"], q_diff["removed"])
+            (
+                m_diff["added"],
+                m_diff["removed"],
+                q_diff["added"],
+                q_diff["removed"],
+                o_diff["added"],
+                o_diff["removed"],
+            )
         ):
             apis_changed[ep] = {
                 "methods_added": m_diff["added"],
                 "methods_removed": m_diff["removed"],
                 "query_params_added": q_diff["added"],
                 "query_params_removed": q_diff["removed"],
+                "origins_added": o_diff["added"],
+                "origins_removed": o_diff["removed"],
             }
 
     # 3. Frontend routes diff
@@ -393,6 +405,11 @@ def diff_targets(
     sec_added = [new_sec_idx[k] for k in sorted(set(new_sec_idx) - set(old_sec_idx))]
     sec_removed = [old_sec_idx[k] for k in sorted(set(old_sec_idx) - set(new_sec_idx))]
 
+    actionable_sec_added = [s for s in sec_added if s.get("severity") != "info"]
+    actionable_sec_removed = [s for s in sec_removed if s.get("severity") != "info"]
+    pub_sec_added = [s for s in sec_added if s.get("severity") == "info"]
+    pub_sec_removed = [s for s in sec_removed if s.get("severity") == "info"]
+
     semantic_change_count = (
         len(apis_added)
         + len(apis_removed)
@@ -409,8 +426,8 @@ def diff_targets(
         + sum(len(infra_diff[k]["added"]) + len(infra_diff[k]["removed"]) for k in infra_diff)
         + len(sm_added)
         + len(sm_removed)
-        + len(sec_added)
-        + len(sec_removed)
+        + len(actionable_sec_added)
+        + len(actionable_sec_removed)
     )
 
     old_risk = old_scan["risk"]
@@ -432,6 +449,7 @@ def diff_targets(
         "mode": "diff",
         "old_target": str(old_path),
         "new_target": str(new_path),
+        "config_public_endpoints": new_scan.get("config_public_endpoints", []),
         "elapsed_ms": elapsed_ms,
         "warnings": warnings,
         "deploy_summary": deploy_summary,
@@ -461,8 +479,10 @@ def diff_targets(
             "infra_leaks_removed": sum(len(infra_diff[k]["removed"]) for k in infra_diff),
             "source_maps_added": len(sm_added),
             "source_maps_removed": len(sm_removed),
-            "secrets_added": len(sec_added),
-            "secrets_removed": len(sec_removed),
+            "secrets_added": len(actionable_sec_added),
+            "secrets_removed": len(actionable_sec_removed),
+            "public_keys_added": len(pub_sec_added),
+            "public_keys_removed": len(pub_sec_removed),
         },
         "diff": {
             "chunks": chunks_diff,
@@ -493,5 +513,24 @@ def diff_targets(
             "infra_leaks": infra_diff,
             "source_maps": {"added": sm_added, "removed": sm_removed},
             "secrets": {"added": sec_added, "removed": sec_removed},
+            "added_sources": {
+                "routes": {
+                    r: new_f["routes"]["sources"].get(r, [])
+                    for r in routes_all_diff["added"]
+                },
+                "rbac": {
+                    r: new_f["rbac"]["sources"].get(r, [])
+                    for r in roles_diff["added"]
+                },
+                "feature_flags": {
+                    fl: new_f["feature_flag_sources"].get(fl, [])
+                    for fl in ff_diff["added"]
+                },
+                "infra_leaks": {
+                    item: new_f["infra_leaks"]["sources"].get(item, [])
+                    for k in ("sql_db", "cli_ops", "internal_net")
+                    for item in infra_diff[k]["added"]
+                },
+            },
         },
     }
